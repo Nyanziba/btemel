@@ -51,7 +51,8 @@ It also lists the nodes that no run reaches, and the conditions of a rule that t
 at. A condition is known by its name: conditions with one name have one value in a tick.
 
 `Check.written(given)` is another rule: no node reads a key of the blackboard before it has a value.
-A tree from XML knows its keys; for other nodes, tell them with
+A tree from XML knows the keys of its ports, but not a key that an action takes itself with
+`Blackboard.at`. For those and for other nodes, tell them with
 `Bt.touching(node, ["read"], ["written"])`.
 
 ```
@@ -125,7 +126,9 @@ the leaves answered, the state of every node, and the `values` you want to keep,
   old records after a change of the tree.
 
 Leaves are known by their place in the tree, so a record belongs to the tree it was made with. When
-two branches fail at the very same moment, a replay may report the other one.
+branches of a Parallel end in the same tick, their order cannot always be repeated: in rare cases a
+replay has another outcome or another state of a node, and `differs` gives a tick though the tree is
+the same.
 
 ## A tick
 

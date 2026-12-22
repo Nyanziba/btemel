@@ -220,7 +220,8 @@ type Script(
 )
 
 ## Runs `tree` on a virtual clock, with leaves that answer as in the record and in the same order. The
-## actions do not run. When two branches fail at the very same moment, the outcome may be the other one.
+## actions do not run. When branches of a Parallel end in the same
+## tick, in rare cases the outcome or the state of a node is another one.
 pub fn replay[A](tree: Node[A], ticks: List[Tick]) -> Replay uses { Async } {
   zero = Instant.from_unix_milliseconds(Int64.from_int(0))
   # Longer than any leaf waits for its turn.
@@ -272,7 +273,7 @@ pub fn replay[A](tree: Node[A], ticks: List[Tick]) -> Replay uses { Async } {
 }
 
 ## The first tick in which the tree did something else than in the record, if there is one: the tree
-## or its library has changed since.
+## or its library has changed since. In rare cases it is the order in a Parallel, see `replay`.
 pub fn differs[A](tree: Node[A], ticks: List[Tick]) -> Option[Int] uses { Async } {
   again = replay(tree, ticks)
   List.zip(ticks, again.ticks) |> List.filter(|(a, b)| a.marks != b.marks) match {
