@@ -1,7 +1,11 @@
 # Nodes that share values: one finds a goal, a SubTree drives to it, a guard watches the battery.
 import Bt.{Failed, Step, Ticker}
 import Bt.Blackboard
+import Bt.Check
+import Bt.Check.{UnknownAction}
 import Bt.Blackboard.{BadValue, Board, Kind, Slot}
+import Bt.Record
+import Bt.Record.{BadRecord}
 import Bt.Xml
 import Bt.Xml.{Invalid, Leaf, Test}
 import Std.Console.{Console}
@@ -66,29 +70,73 @@ fn leaves() -> List[Leaf[{ Board, Console, Ticker }]] {
   ]
 }
 
-fn show(tick: Int) -> () uses { Board, Console } {
-  board <- Board
+# Is a key read before it has a value? This is known without running the tree.
+fn look_at(path: String) {
   console <- Console
-  values = List.map(board.all(), |(k, v)| "#{k} = #{v}")
-  console.print_line("tick #{tick}: #{List.join(values, ", ")}")
+  fs <- FileSystem
+  console.print_line("# #{path}")
+  {
+    tree = Xml.load(fs.read_text(path), leaves(), 50, ["battery"])
+    console.print_line(Check.describe(Check.check(tree, [Check.written(["battery"])], 10000)))
+  } escape {
+    Invalid(problems:) -> List.each(problems, |p| console.print_line("line #{p.line}: #{p.reason}"))
+    UnknownAction(name:) -> console.print_line("no action #{name}")
+  }
+}
+
+# Runs the tree and keeps every tick in a file.
+fn record(battery: String, path: String) {
+  console <- Console
+  fs <- FileSystem
+  console.print_line("# battery #{battery}")
+  fs.write_text(path, "")
+  {
+    tree = Xml.load(fs.read_text("tree.xml"), leaves(), 50, ["battery"])
+    (outcome, _) = Blackboard.run([("battery", battery)], || {
+      Record.run(
+        tree,
+        50,
+        || {
+          board <- Board
+          board.all()
+        },
+        |line| {
+          fs.append_text(path, "#{line}\n") escape {
+            _ -> console.print_line("not saved: #{line}")
+          }
+        },
+      )
+    })
+    console.print_line("#{outcome}")
+  } escape {
+    Invalid(..) -> ()
+  }
+}
+
+# Shows a record, tick by tick. The robot is not needed.
+fn play(path: String) {
+  console <- Console
+  fs <- FileSystem
+  console.print_line("# #{path}")
+  {
+    tree = Xml.load(fs.read_text("tree.xml"), leaves(), 50, ["battery"])
+    ticks = Record.read(fs.read_text(path))
+    List.each(ticks, |t| console.print_line(Record.draw(tree, t)))
+    console.print_line(
+      "#{Record.replay(tree, ticks).outcome}, differs: #{Record.differs(tree, ticks)}",
+    )
+  } escape {
+    Invalid(..)      -> ()
+    BadRecord(line:) -> console.print_line("line #{line} is not a tick")
+  }
 }
 
 fn main() {
   with Process {
-    console <- Console
-    fs <- FileSystem
-    {
-      tree = Xml.load(fs.read_text("tree.xml"), leaves(), 50, ["battery"])
-      List.each(["100", "40"], |battery| {
-        console.print_line("# battery #{battery}")
-        (outcome, _) = Blackboard.run([("battery", battery)], || Bt.run(tree, 50, |s| show(s.tick)))
-        console.print_line("#{outcome}")
-      })
-    } escape {
-      Invalid(problems:) -> List.each(
-        problems,
-        |p| console.print_line("line #{p.line}: #{p.reason}"),
-      )
-    }
+    look_at("tree.xml")
+    look_at("fallback.xml")
+    record("100", "full.jsonl")
+    record("40", "low.jsonl")
+    play("low.jsonl")
   }
 }

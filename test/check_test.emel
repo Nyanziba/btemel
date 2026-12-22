@@ -1,17 +1,17 @@
 import Check.{Broken, Completed, Continued, GaveUp, Holds, Moment, Report, Rule, UnknownAction}
-import Lib.{Node}
+import Lib.{About, Node}
 import Std.Map.{Map}
 
 fn act(name: String) -> Node[Int] {
-  Lib.Action(name:, step: 0)
+  Lib.Action(name:, step: 0, about: Lib.unknown())
 }
 
 fn cond(name: String) -> Node[Int] {
-  Lib.Condition(name:, step: 0)
+  Lib.Condition(name:, step: 0, about: Lib.unknown())
 }
 
 fn guarded(name: String, child: Node[Int]) -> Node[Int] {
-  Lib.Guard(name:, check: 0, child:)
+  Lib.Guard(name:, check: 0, about: Lib.unknown(), child:)
 }
 
 fn ask(tree: Node[Int], rules: List[Rule]) -> Report {
@@ -227,4 +227,217 @@ fn search(seed: Int, n: Int, found: Int, best: String) -> (Int, String) uses { A
 fn random_runs_of_the_model_match_the_real_tree() {
   (found, best) = search(1, 3000, 0, "")
   if found > 0 { panic("#{found} differ, the shortest:\n#{best}") } else { () }
+}
+
+# ---- keys of the blackboard
+
+fn using(name: String, reads: List[String], writes: List[String]) -> Node[Int] {
+  Lib.touching(act(name), reads, writes)
+}
+
+fn why(tree: Node[Int], given: List[String]) -> String {
+  ask(tree, [Check.written(given)]) match {
+    Broken(why:, trace:, ..) -> "#{why} (#{List.length(trace)})"
+    Holds(..)                -> "holds"
+    GaveUp(..)               -> "gave up"
+  }
+}
+
+@test
+fn a_key_is_read_before_it_is_written() {
+  find = using("find", [], ["goal"])
+  drive = using("drive", ["goal"], [])
+  assert why(Lib.sequence("s", [find, drive]), []) == "holds"
+  assert why(Lib.sequence("s", [drive, find]), [])
+    == "drive reads {goal}, which may have no value yet (1)"
+  assert why(Lib.sequence("s", [drive, find]), ["goal"]) == "holds"
+  # `drive` runs when `find` has failed.
+  assert why(Lib.fallback("f", [find, drive]), [])
+    == "drive reads {goal}, which may have no value yet (1)"
+  assert why(Lib.sequence("s", [Lib.force("o", True, find), drive]), [])
+    == "drive reads {goal}, which may have no value yet (1)"
+  assert why(Lib.sequence("s", [Lib.retry("r", 3, find), drive]), []) == "holds"
+}
+
+@test
+fn siblings_do_not_wait_for_each_other() {
+  find = using("find", [], ["goal"])
+  drive = using("drive", ["goal"], [])
+  assert why(Lib.parallel("p", [find, drive]), [])
+    == "drive reads {goal}, which may have no value yet (1)"
+  assert why(Lib.sequence("s", [Lib.parallel("p", [find, act("other")]), drive]), []) == "holds"
+}
+
+# A writer that always ends at once: still, the other branch may be first.
+@test
+fn a_sure_sibling_does_not_help_in_the_same_tick() {
+  sure = |name, reads, writes| Lib.Action(
+    name:,
+    step: 0,
+    about: About(reads:, writes:, instant: True, certain: True),
+  )
+  set = sure("set", [], ["goal"])
+  drive = sure("drive", ["goal"], [])
+  assert why(Lib.sequence("s", [set, drive]), []) == "holds"
+  assert why(Lib.parallel("p", [set, drive]), [])
+    == "drive reads {goal}, which may have no value yet (1)"
+  assert why(Lib.sequence("s", [Lib.parallel("p", [set, act("other")]), drive]), []) == "holds"
+}
+
+@test
+fn guards_and_conditions_read_keys_too() {
+  low = |child| Lib.touching(guarded("low", child), ["level"], [])
+  measure = using("measure", [], ["level"])
+  assert why(low(measure), []) == "low reads {level}, which may have no value yet (1)"
+  assert why(Lib.sequence("s", [measure, low(act("go"))]), []) == "holds"
+  assert why(Lib.sequence("s", [Lib.touching(cond("low"), ["level"], []), measure]), [])
+    == "low reads {level}, which may have no value yet (1)"
+}
+
+@test
+fn what_was_written_stays_after_a_halt() {
+  # The first round writes `goal` and then the guard fails.
+  tree = Lib.fallback(
+    "f",
+    [
+      guarded("ok", Lib.sequence("s", [using("find", [], ["goal"]), act("go")])),
+      using("home", ["goal"], []),
+    ],
+  )
+  assert why(tree, []) == "home reads {goal}, which may have no value yet (1)"
+  assert why(Lib.sequence("all", [using("first", [], ["goal"]), tree]), []) == "holds"
+}
+
+# Gives keys to the actions of a random tree.
+fn with_keys(node: Node[Int], seed: Int) -> (Int, Node[Int]) {
+  s = rand(seed)
+  s2 = rand(s)
+  many = |cs| List.fold(cs, from: (s2, []), f: |(x, done), c| {
+    (y, c2) = with_keys(c, x)
+    (y, List.append(done, [c2]))
+  })
+  node match {
+    Lib.Action(..) -> (
+      s2,
+      Lib.touching(
+        node,
+        if pick(s, 3) == 0 { ["k#{pick(s2, 2)}"] } else { [] },
+        if pick(s, 3) > 0 { ["k#{pick(s2, 2)}"] } else { [] },
+      ),
+    )
+    Lib.Sequence(name:, children:) -> {
+      (x, cs) = many(children)
+      (x, Lib.sequence(name, cs))
+    }
+    Lib.Fallback(name:, children:) -> {
+      (x, cs) = many(children)
+      (x, Lib.fallback(name, cs))
+    }
+    Lib.Parallel(name:, children:) -> {
+      (x, cs) = many(children)
+      (x, Lib.parallel(name, cs))
+    }
+    Lib.Guard(name:, child:, ..) -> {
+      (x, c) = with_keys(child, s2)
+      (x, guarded(name, c))
+    }
+    Lib.Timeout(name:, ticks:, child:) -> {
+      (x, c) = with_keys(child, s2)
+      (x, Lib.timeout(name, ticks, c))
+    }
+    Lib.Retry(name:, attempts:, child:) -> {
+      (x, c) = with_keys(child, s2)
+      (x, Lib.retry(name, attempts, c))
+    }
+    Lib.Inverter(name:, child:) -> {
+      (x, c) = with_keys(child, s2)
+      (x, Lib.inverter(name, c))
+    }
+    Lib.Force(name:, success:, child:) -> {
+      (x, c) = with_keys(child, s2)
+      (x, Lib.force(name, success, c))
+    }
+    _ -> (s2, node)
+  }
+}
+
+fn abouts(node: Node[Int], path: String) -> List[(String, About)] {
+  below = |cs| List.range(0, List.length(cs))
+    |> List.zip(cs)
+    |> List.flat_map(|(i, c)| abouts(c, "#{path}/#{i}"))
+  node match {
+    Lib.Action(about:, ..)      -> [(path, about)]
+    Lib.Sequence(children:, ..) -> below(children)
+    Lib.Fallback(children:, ..) -> below(children)
+    Lib.Parallel(children:, ..) -> below(children)
+    Lib.Guard(child:, ..)       -> below([child])
+    Lib.Timeout(child:, ..)     -> below([child])
+    Lib.Retry(child:, ..)       -> below([child])
+    Lib.Inverter(child:, ..)    -> below([child])
+    Lib.Force(child:, ..)       -> below([child])
+    _                           -> []
+  }
+}
+
+# Follows the order in which the real tree moved. True if a key was read before it was written.
+fn reads_too_early(tree: Node[Int], trace: List[Moment]) -> Bool uses { Async } {
+  known = abouts(tree, "0")
+  steps = List.zip(trace, Check.replay(tree, trace).moved)
+    |> List.flat_map(
+      |(m, paths)| List.map(
+        paths,
+        |path| (path, List.any(m.moves, |x| x.path == path && x.did == Completed)),
+      ),
+    )
+  (_, early) = List.fold(steps, from: ([], False), f: |(done, early), (path, completed)| {
+    about = List.filter(known, |(p, _)| p == path) match {
+      [(_, a), ..] -> a
+      []           -> Lib.unknown()
+    }
+    (
+      if completed { List.append(done, about.writes) } else { done },
+      early || !all_in(about.reads, done),
+    )
+  })
+  early
+}
+
+fn parallel_free(tree: Node[Int]) -> Bool {
+  !String.contains(Lib.render(tree, Lib.unstarted()), "[Parallel]")
+}
+
+# (trees that hold, trees that are broken, disagreements)
+fn compare_keys(seed: Int, n: Int, acc: (Int, Int, Int)) -> (Int, Int, Int) uses { Async } {
+  if n == 0 {
+    acc
+  } else {
+    (holds, breaks, wrong) = acc
+    (s, plain) = random_tree(rand(seed), 1 + seed % 2)
+    (s2, tree) = with_keys(plain, s)
+    next = ask(tree, [Check.written([])]) match {
+      Holds(..) -> {
+        early = List.any(List.range(0, 4), |i| {
+          (trace, _) = Check.sample(tree, 6, s2 + i)
+          reads_too_early(tree, trace)
+        })
+        (holds + 1, breaks, if early { wrong + 1 } else { wrong })
+      }
+      # In a Parallel the real order may be the lucky one.
+      Broken(trace:, ..) -> (
+        holds,
+        breaks + 1,
+        if parallel_free(tree) && !reads_too_early(tree, trace) { wrong + 1 } else { wrong },
+      )
+      GaveUp(..) -> acc
+    }
+    compare_keys(seed + 1, n - 1, next)
+  }
+}
+
+@test
+fn random_trees_agree_on_keys_with_the_real_tree() {
+  (holds, breaks, wrong) = compare_keys(1, 600, (0, 0, 0))
+  assert wrong == 0
+  assert holds > 100
+  assert breaks > 100
 }

@@ -1,0 +1,391 @@
+## Keeps what happened in a run, one line of JSON for each tick, so that it can be looked at tick by
+## tick and run again without the robot.
+import Lib.{
+  Action,
+  Condition,
+  Failed,
+  Failure,
+  Fallback,
+  Force,
+  Guard,
+  Halted,
+  Idle,
+  Inverter,
+  Node,
+  Outcome,
+  Parallel,
+  Retry,
+  Running,
+  Sequence,
+  Snapshot,
+  Status,
+  Step,
+  Stopped,
+  Succeeded,
+  Success,
+  Ticker,
+  Timeout,
+}
+import Std.Clock.{Clock, TestClock}
+import Std.Instant.{Instant}
+import Std.Dynamic.{Decode, Encode}
+import Std.Json
+import Std.State.{State}
+import Std.Task
+
+## What a condition or guard said, or how an action ended. `reason` is empty on success.
+## `started` is how many leaves had started in this tick by then: `replay` needs it for the order.
+pub type Answer(path: String, ok: Bool, reason: String, started: Int)
+  derive Eq, Show, Encode, Decode
+
+## A node and its state: `R`unning, `S`uccess, `F`ailure or `H`alted.
+pub type Mark(path: String, state: String) derive Eq, Show, Encode, Decode
+
+## A value that the program wanted to keep, such as a sensor or a key of the blackboard.
+pub type Value(name: String, value: String) derive Eq, Show, Encode, Decode
+
+## One tick.
+pub type Tick(tick: Int, answers: List[Answer], marks: List[Mark], values: List[Value])
+  derive Eq, Show, Encode, Decode
+
+## Line `line` is not a tick.
+pub error BadRecord(line: Int) derive Eq, Show
+
+# ---- recording
+
+type Answers(all: List[Answer], started: Int)
+
+## `Lib.run` that gives `save` one line at the end of every tick. `values` are kept with it. What was
+## saved before a crash can still be read.
+pub fn run[R, S](
+  tree: Node[Step[{ Ticker, R }]],
+  period: Int,
+  values: fn() -> List[(String, String)] fails {} uses { S },
+  save: fn(String) -> () fails {} uses { S },
+) -> Outcome uses { Async, Clock, R, S } {
+  (outcome, _) = State.run(Answers(all: [], started: 0), || {
+    Lib.run(heard(tree, "0"), period, |s| {
+      answers <- State[Answers]
+      save(
+        Json.encode(
+          Tick(
+            tick: s.tick,
+            answers: answers.get().all,
+            marks: marks_of(s),
+            values: List.map(values(), |(name, value)| Value(name:, value:)),
+          ),
+        ),
+      )
+      answers.set(Answers(all: [], started: 0))
+    })
+  })
+  outcome
+}
+
+fn marks_of(s: Snapshot) -> List[Mark] {
+  List.map(
+    Lib.statuses(s),
+    |(path, status)| Mark(
+      path:,
+      state: status match {
+        Idle    -> "I"
+        Running -> "R"
+        Success -> "S"
+        Failure -> "F"
+        Halted  -> "H"
+      },
+    ),
+  )
+}
+
+# The tree with leaves of another type; `leaf` gets the path, the name and the leaf.
+fn change[A, B](
+  node: Node[A],
+  path: String,
+  leaf: fn(String, String, A) -> B fails {} uses {},
+) -> Node[B] {
+  below = |c| change(c, "#{path}/0", leaf)
+  all = |cs| List.range(0, List.length(cs))
+    |> List.zip(cs)
+    |> List.map(|(i, c)| change(c, "#{path}/#{i}", leaf))
+  node match {
+    Action(name:, step:, about:)    -> Action(name:, step: leaf(path, name, step), about:)
+    Condition(name:, step:, about:) -> Condition(name:, step: leaf(path, name, step), about:)
+    Guard(name:, check:, about:, child:) -> Guard(
+      name:,
+      check: leaf(path, name, check),
+      about:,
+      child: below(child),
+    )
+    Sequence(name:, children:)      -> Sequence(name:, children: all(children))
+    Fallback(name:, children:)      -> Fallback(name:, children: all(children))
+    Parallel(name:, children:)      -> Parallel(name:, children: all(children))
+    Timeout(name:, ticks:, child:)  -> Timeout(name:, ticks:, child: below(child))
+    Retry(name:, attempts:, child:) -> Retry(name:, attempts:, child: below(child))
+    Inverter(name:, child:)         -> Inverter(name:, child: below(child))
+    Force(name:, success:, child:)  -> Force(name:, success:, child: below(child))
+  }
+}
+
+fn heard[R](node: Node[Step[R]], path: String) -> Node[Step[{ State[Answers], R }]] {
+  change(node, path, |at, _, step| {
+    run = step.run
+    Step(run: || {
+      answers <- State[Answers]
+      answers.update(|a| Answers(started: a.started + 1, ..a))
+      run() escape {
+        Failed(reason:) -> {
+          tell(at, False, reason)
+          fail Failed(reason:)
+        }
+      }
+      tell(at, True, "")
+    })
+  })
+}
+
+fn tell(path: String, ok: Bool, reason: String) -> () uses { State[Answers] } {
+  answers <- State[Answers]
+  answers.update(
+    |a| Answers(all: List.append(a.all, [Answer(path:, ok:, reason:, started: a.started)]), ..a),
+  )
+}
+
+# ---- reading
+
+## The ticks in `text`, one on each line.
+pub fn read(text: String) -> List[Tick] fails BadRecord {
+  lines = String.split(text, "\n")
+  List.range(1, List.length(lines) + 1)
+    |> List.zip(lines)
+    |> List.filter(|(_, l)| String.trim(l) != "")
+    |> List.map(|(i, l)| {
+      tick: Tick = Json.decode(l) escape {
+        _ -> fail BadRecord(line: i)
+      }
+      tick
+    })
+}
+
+## The state of the tree at the end of `tick`, for `Lib.render` and `Lib.status`.
+pub fn snapshot(tick: Tick) -> Snapshot {
+  Lib.snapshot(
+    tick.tick,
+    List.map(
+      tick.marks,
+      |m| (
+        m.path,
+        m.state match {
+          "R" -> Running
+          "S" -> Success
+          "F" -> Failure
+          "H" -> Halted
+          _   -> Idle
+        },
+      ),
+    ),
+  )
+}
+
+## The tree and the values at the end of `tick`.
+pub fn draw[A](tree: Node[A], tick: Tick) -> String {
+  values = List.map(tick.values, |v| "  #{v.name} = #{v.value}")
+  failures = List.filter(tick.answers, |a| !a.ok) |> List.map(|a| "  #{a.reason}")
+  String.join(
+    List.append(
+      ["tick #{tick.tick}", Lib.render(tree, snapshot(tick))],
+      List.append(failures, values),
+    ),
+    "\n",
+  )
+}
+
+# ---- running again
+
+## What a tree did with the answers of a record. `outcome` is None if the record ends before the tree
+## does. `unanswered` are the ticks and paths where a condition was asked, but not in the record: it
+## was taken as false.
+pub type Replay(ticks: List[Tick], outcome: Option[Outcome], unanswered: List[(Int, String)])
+
+# `start` is when the first tick of `rest` has begun, `given` are the paths that have answered in it,
+# `started` counts the leaves that have started in it, and `over` is set when the tree goes on after the record.
+type Script(
+  rest: List[Tick],
+  done: List[Tick],
+  unanswered: List[(Int, String)],
+  start: Instant,
+  given: List[String],
+  started: Int,
+  over: Bool,
+)
+
+## Runs `tree` on a virtual clock, with leaves that answer as in the record and in the same order. The
+## actions do not run. When two branches fail at the very same moment, the outcome may be the other one.
+pub fn replay[A](tree: Node[A], ticks: List[Tick]) -> Replay uses { Async } {
+  zero = Instant.from_unix_milliseconds(Int64.from_int(0))
+  # Longer than any leaf waits for its turn.
+  period = List.fold(ticks, from: 0, f: |n, t| Int.max(n, List.length(t.answers))) + 2
+  ((outcome, script), _) = State.run(
+    zero,
+    || with TestClock {
+      State.run(
+        Script(
+          rest: ticks,
+          done: [],
+          unanswered: [],
+          start: zero,
+          given: [],
+          started: 0,
+          over: False,
+        ),
+        || {
+          Task.timeout(
+            2 * period * (List.length(ticks) + 1),
+            || Lib.run(scripted(tree), period, |s| {
+              script <- State[Script]
+              clock <- Clock
+              start = clock.now()
+              script.update(
+                |x| x.rest match {
+                  [] -> Script(over: True, ..x)
+                  [t, ..rest] -> Script(
+                    rest:,
+                    done: List.append(x.done, [Tick(marks: marks_of(s), ..t)]),
+                    start:,
+                    given: [],
+                    started: 0,
+                    ..x,
+                  )
+                },
+              )
+            }),
+          )
+        },
+      )
+    },
+  )
+  Replay(
+    ticks: script.done,
+    outcome: if script.over { None } else { outcome },
+    unanswered: script.unanswered,
+  )
+}
+
+## The first tick in which the tree did something else than in the record, if there is one: the tree
+## or its library has changed since.
+pub fn differs[A](tree: Node[A], ticks: List[Tick]) -> Option[Int] uses { Async } {
+  again = replay(tree, ticks)
+  List.zip(ticks, again.ticks) |> List.filter(|(a, b)| a.marks != b.marks) match {
+    [(a, _), ..] -> Some(a.tick)
+    []           -> None
+  }
+}
+
+fn scripted[A](tree: Node[A]) -> Node[Step[{ Clock, State[Script], Ticker }]] {
+  asks = conditions(tree, "0")
+  change(
+    tree,
+    "0",
+    |path, name, _| if List.any(asks, |p| p == path) {
+      Step(run: || {
+        begin()
+        answer(path) match {
+          Some(a) -> say(a)
+          None -> {
+            script <- State[Script]
+            script.update(
+              |x| x.rest match {
+                [t, ..] -> Script(unanswered: List.append(x.unanswered, [(t.tick, path)]), ..x)
+                []      -> x
+              },
+            )
+            fail Failed(reason: "#{name} is not in the record")
+          }
+        }
+      })
+    } else {
+      Step(run: || {
+        begin()
+        wait_for(path)
+      })
+    },
+  )
+}
+
+fn begin() -> () uses { State[Script] } {
+  script <- State[Script]
+  script.update(|x| Script(started: x.started + 1, ..x))
+}
+
+fn say(a: Answer) -> () fails Failed {
+  if a.ok { () } else { fail Failed(reason: a.reason) }
+}
+
+fn wait_for(path: String) -> () fails Failed uses { Clock, State[Script], Ticker } {
+  answer(path) match {
+    Some(a) -> say(a)
+    None -> {
+      ticker <- Ticker
+      ticker.next()
+      wait_for(path)
+    }
+  }
+}
+
+# What the leaf at `path` said in this tick. It returns when everything that happened before in the
+# record has happened: when two branches of a Parallel end in one tick, the first one decides.
+fn answer(path: String) -> Option[Answer] uses { Clock, State[Script] } {
+  script <- State[Script]
+  now = script.get()
+  now.rest match {
+    [] -> None
+    [t, ..] -> {
+      (before, found) = List.fold(
+        t.answers,
+        from: ([], None),
+        f: |(before, found), a| found match {
+          Some(_) -> (before, found)
+          None -> if a.path == path {
+            (before, Some(a))
+          } else {
+            (List.append(before, [a.path]), None)
+          }
+        },
+      )
+      found match {
+        None -> ()
+        Some(a) -> {
+          if now.started < a.started || !List.all(before, |b| List.any(now.given, |g| g == b)) {
+            clock <- Clock
+            passed = Int64.to_int(
+              Instant.to_unix_milliseconds(clock.now()) - Instant.to_unix_milliseconds(now.start),
+            )
+            clock.sleep(Int.max(0, List.length(before) + 1 - passed))
+          } else {
+            ()
+          }
+          script.update(|x| Script(given: [path, ..x.given], ..x))
+        }
+      }
+      found
+    }
+  }
+}
+
+fn conditions[A](node: Node[A], path: String) -> List[String] {
+  all = |cs| List.range(0, List.length(cs))
+    |> List.zip(cs)
+    |> List.flat_map(|(i, c)| conditions(c, "#{path}/#{i}"))
+  node match {
+    Action(..)              -> []
+    Condition(..)           -> [path]
+    Guard(child:, ..)       -> [path, ..all([child])]
+    Sequence(children:, ..) -> all(children)
+    Fallback(children:, ..) -> all(children)
+    Parallel(children:, ..) -> all(children)
+    Timeout(child:, ..)     -> all([child])
+    Retry(child:, ..)       -> all([child])
+    Inverter(child:, ..)    -> all([child])
+    Force(child:, ..)       -> all([child])
+  }
+}

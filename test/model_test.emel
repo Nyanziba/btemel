@@ -143,8 +143,7 @@ fn begin(plan: Plan, t: Int, acting: Bool) -> Res {
     Tmo(n:, c:) -> if n > 0 {
       wrap(start(c, t, acting), |l| InTmo(end: t + n, cur: l))
     } else {
-      o = out_of(start(c, t, acting))
-      Done(ok: False, out: Out(must: [], may: List.append(o.must, o.may)))
+      Done(ok: False, out: none())
     }
     Rty(n:, c:)           -> in_rty(start(c, t, acting), n, c, t)
   }

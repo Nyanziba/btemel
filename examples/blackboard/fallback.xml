@@ -1,0 +1,12 @@
+<root BTCPP_format="4">
+  <!-- When no goal is found, it drives all the same. -->
+  <BehaviorTree ID="Main">
+    <Sequence>
+      <Fallback>
+        <FindGoal goal="{goal}"/>
+        <Say message="no goal"/>
+      </Fallback>
+      <DriveTo goal="{goal}" left="{left}"/>
+    </Sequence>
+  </BehaviorTree>
+</root>

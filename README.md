@@ -50,8 +50,20 @@ broken: Drive moves while MayMove is False
 It also lists the nodes that no run reaches, and the conditions of a rule that the tree never looks
 at. A condition is known by its name: conditions with one name have one value in a tick.
 
+`Check.written(given)` is another rule: no node reads a key of the blackboard before it has a value.
+A tree from XML knows its keys; for other nodes, tell them with
+`Bt.touching(node, ["read"], ["written"])`.
+
+```
+broken: DriveTo reads {goal}, which may have no value yet
+  tick 0:  | FindGoal fails, Say succeeds, DriveTo goes on
+```
+
+An action is taken to read its keys whenever it moves, and to have written them when it succeeds.
+The branches of a Parallel cannot count on what the others write in the same tick.
+
 - Conditions are free to change, so a trace may need a change that cannot happen in the real world.
-- Only the shape of the tree is checked, not the code of the actions.
+- Only the shape of the tree and its keys are checked, not the code of the actions.
 - Every condition doubles the work of a tick.
 
 `Check.replay(tree, trace)` runs the real tree along a trace, to draw it.
@@ -94,12 +106,26 @@ Anything else is a problem, not ignored: other scripts, `_skipIf` and the like, 
 - a key that is read, but that no node writes and that is not in `given`: often a misspelt name;
 - a key that is used as two kinds.
 
-Whether a key is written before it is read is not checked: the node that reads it fails with
-`{key} has no value yet`. A condition that fails in this way is false. Without XML, use
+To find a key that is read too early, use `Check.written`. When it happens in a run, the node fails
+with `{key} has no value yet`; a condition is then false. Without XML, use
 `Blackboard.at("goal", point())` in the actions.
 
 For `Check`, a condition that looks at another key is another condition: its ports are part of its
 name, as `BatteryAbove(min=20, level={battery})`, unless it has a `name`.
+
+## Records
+
+`Record.run(tree, period, values, save)` is `Bt.run` that gives `save` one line of JSON per tick: what
+the leaves answered, the state of every node, and the `values` you want to keep, such as
+`Board.all()`. Save each line at once, and a crash leaves a record up to the last tick.
+
+- `Record.read(text)` and `Record.draw(tree, tick)` show a run tick by tick.
+- `Record.replay(tree, ticks)` runs the tree again with the recorded answers, without the robot.
+- `Record.differs(tree, ticks)` gives the first tick in which the tree now does something else: run
+  old records after a change of the tree.
+
+Leaves are known by their place in the tree, so a record belongs to the tree it was made with. When
+two branches fail at the very same moment, a replay may report the other one.
 
 ## A tick
 

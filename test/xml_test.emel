@@ -482,3 +482,47 @@ fn two_conditions_with_one_name_are_a_problem() {
   body = "<Sequence>\n<Script code='a := true; b := true'/>\n<On name='ok' x='{a}'/>\n<On name='ok' x='{a}'/>\n<On name='ok' x='{b}'/>\n</Sequence>"
   assert wrong(body, [on()]) == [(7, "another condition is named ok in line 5")]
 }
+
+fn early(body: String, leaves: List[Leaf[{ Board, State[Log], Ticker }]]) -> String {
+  Check.check(read(body, leaves), [Check.written([])], 10000) match {
+    Broken(why:, ..) -> why
+    Holds(..)        -> "holds"
+    _                -> "gave up"
+  } escape {
+    UnknownAction(name:) -> panic(name)
+  }
+}
+
+@test
+fn trees_from_xml_know_their_keys() {
+  leaves = [says("Say"), sets("Think", "text", "x")]
+  assert early("<Sequence><Think text='{a}'/><Say message='{a}'/></Sequence>", leaves) == "holds"
+  assert early("<Sequence><Say message='{a}'/><Think text='{a}'/></Sequence>", leaves)
+    == "Say reads {a}, which may have no value yet"
+  assert early("<Fallback><Think text='{a}'/><Say message='{a}'/></Fallback>", leaves)
+    == "Say reads {a}, which may have no value yet"
+  # A Script with values only always ends at once with success.
+  assert early("<Sequence><Script code='a := 1; b := a'/><Say message='{b}'/></Sequence>", leaves)
+    == "holds"
+  assert early("<Sequence><Script code='b := a; a := 1'/><Say message='{b}'/></Sequence>", leaves)
+    == "Script reads {a}, which may have no value yet"
+  assert early(
+    "<Sequence><ForceFailure><Script code='a := 1'/></ForceFailure><Say message='{a}'/></Sequence>",
+    leaves,
+  )
+    == "holds"
+}
+
+@test
+fn the_subtree_example_writes_before_it_reads() {
+  Check.check(
+    loaded(REMAPPING, [says("SaySomething"), move_base(False)]),
+    [Check.written([])],
+    10000,
+  ) match {
+    Holds(..) -> ()
+    r         -> panic(Check.describe(r))
+  } escape {
+    UnknownAction(name:) -> panic(name)
+  }
+}

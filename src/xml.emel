@@ -1,7 +1,7 @@
 ## Reads trees in the XML format of BehaviorTree.CPP 4 (`BTCPP_format="4"`). What this library has no
 ## node for is a problem, with its line, before anything runs.
 import Blackboard.{At, BadValue, Board, Fixed, Kind, Slot}
-import Lib.{Failed, Node, Step}
+import Lib.{About, Failed, Node, Step}
 import Std.Map.{Map}
 import Std.State.{State}
 
@@ -627,7 +627,7 @@ fn node[R](e: Elem, place: Place[R]) -> (Node[Step[{ Board, R }]], List[Note]) {
         (name, what) = asked(e, id, place.scope)
         made(e, id, [Named(line: e.line, name:, what:), ..p], place, |ports| {
           check = make(ports).check
-          Lib.Condition(name:, step: testing(name, check))
+          Lib.Condition(name:, step: testing(name, check), about: Lib.unknown())
         })
       }
       (None, _, p) -> (hole(), p)
@@ -684,7 +684,7 @@ fn reactive[R](
           (name, what) = asked(c, id, place.scope)
           made(c, id, [Named(line: c.line, name:, what:), ..found], place, |ports| {
             check = make(ports).check
-            Lib.Guard(name:, check: testing(name, check), child: inner)
+            Lib.Guard(name:, check: testing(name, check), about: Lib.unknown(), child: inner)
           })
         }
         (Some(Does(..)), id, found) -> (
@@ -850,11 +850,26 @@ fn assign[R](
     Const(value:) -> Fixed(value:)
   }
   moves = List.map(pairs, |(to, from)| (slot(to), slot(from)))
-  node = Lib.action(
-    label,
-    || List.each(moves, |(to, from)| Blackboard.write(to, Blackboard.read(from))),
+  notes = List.flat_map(pairs, |(to, from)| List.append(wire(from, False), wire(to, True)))
+  # A key that the same script has written just before is not read from outside.
+  (reads, _) = List.fold(
+    pairs,
+    from: ([], []),
+    f: |(reads, done), (to, from)| (
+      from match {
+        Key(key:) where !List.any(done, |k| k == key) -> [key, ..reads]
+        _                                             -> reads
+      },
+      to match {
+        Key(key:) -> [key, ..done]
+        _         -> done
+      },
+    ),
   )
-  (node, List.flat_map(pairs, |(to, from)| List.append(wire(from, False), wire(to, True))))
+  (_, writes) = touched(notes)
+  about = About(reads:, writes:, instant: True, certain: List.length(reads) == 0)
+  run = || List.each(moves, |(to, from)| Blackboard.write(to, Blackboard.read(from)))
+  (Lib.Action(name: label, step: Step(run:), about:), notes)
 }
 
 # The leaf that `e` names, its ID, and the problems.
@@ -929,9 +944,25 @@ fn made[R](
       }
     },
   )
+  (reads, writes) = touched(noted.wires)
   # After a bad port the ports behind it were not asked for.
   unasked = if List.length(p) > 0 { [] } else { extra(e, ["ID", ..noted.asked]) }
-  (n, List.append(found, List.append(p, List.append(unasked, noted.wires))))
+  (
+    Lib.touching(n, reads, writes),
+    List.append(found, List.append(p, List.append(unasked, noted.wires))),
+  )
+}
+
+# The keys that are read and those that are written.
+fn touched(notes: List[Note]) -> (List[String], List[String]) {
+  keys = |wanted| List.flat_map(
+    notes,
+    |n| n match {
+      Wire(key:, writes:, ..) where writes == wanted -> [key]
+      _                                              -> []
+    },
+  )
+  (keys(False), keys(True))
 }
 
 fn ports_of(e: Elem) -> List[(String, String)] {

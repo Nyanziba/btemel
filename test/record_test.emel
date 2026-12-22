@@ -1,0 +1,241 @@
+import Lib.{Failed, Node, Outcome, Step, Stopped, Ticker}
+import Record.{BadRecord, Tick}
+import Std.Clock.{Clock, TestClock}
+import Std.Instant.{Instant}
+import Std.State.{State}
+
+type World(tick: Int, seed: Int)
+
+type File(lines: List[String])
+
+fn random() -> Int uses { State[World] } {
+  world <- State[World]
+  world.update(|w| World(seed: (w.seed * 1366 + 150889) % 714025, ..w))
+  world.get().seed / 97
+}
+
+# An action of random length and end; sometimes it waits for the clock and not for the tick.
+fn wander() -> () fails Failed uses { Clock, State[World], Ticker } {
+  ticker <- Ticker
+  clock <- Clock
+  kind = random() % 8
+  if kind == 0 {
+    fail Failed(reason: "lost #{random() % 9}")
+  } else {
+    if kind < 3 {
+      ()
+    } else {
+      if kind == 3 { clock.sleep(1 + random() % 25) } else { ticker.next() }
+      wander()
+    }
+  }
+}
+
+fn pick(seed: Int, n: Int) -> Int {
+  seed / 97 % n
+}
+
+fn rand(seed: Int) -> Int {
+  (seed * 1366 + 150889) % 714025
+}
+
+fn random_tree(seed: Int, depth: Int) -> (Int, Node[Step[{ Clock, State[World], Ticker }]]) {
+  s = rand(seed)
+  s2 = rand(s)
+  kind = if depth == 0 { pick(s, 6) } else { 3 + pick(s, 20) }
+  if kind == 0 {
+    (s2, Lib.condition("c", || random() % 3 > 0))
+  } else {
+    if kind < 6 {
+      (s2, Lib.action("a", wander))
+    } else {
+      if kind < 14 {
+        (s3, cs) = List.fold(List.range(0, 1 + pick(s2, 3)), from: (s2, []), f: |(x, done), _| {
+          (y, t) = random_tree(x, depth - 1)
+          (y, [t, ..done])
+        })
+        (
+          s3,
+          if kind < 8 {
+            Lib.sequence("s", cs)
+          } else {
+            if kind < 11 { Lib.fallback("f", cs) } else { Lib.parallel("p", cs) }
+          },
+        )
+      } else {
+        (s3, c) = random_tree(s2, depth - 1)
+        (
+          s3,
+          if kind < 18 {
+            Lib.guard("g", || random() % 5 > 0, c)
+          } else {
+            if kind == 18 {
+              Lib.timeout("t", pick(s2, 5), c)
+            } else {
+              if kind == 19 { Lib.inverter("i", c) } else { Lib.retry("r", pick(s2, 4), c) }
+            }
+          },
+        )
+      }
+    }
+  }
+}
+
+fn record(tree: Node[Step[{ Clock, State[World], Ticker }]], seed: Int) -> (Outcome, String)
+  uses { Async } {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  (((outcome, file), _), _) = State.run(
+    start,
+    || with TestClock {
+      State.run(
+        World(tick: 0, seed:),
+        || State.run(File(lines: []), || {
+          Record.run(tree, 10, || [("seed", "#{seed}")], |line| {
+            file <- State[File]
+            file.update(|f| File(lines: List.append(f.lines, [line])))
+          })
+        }),
+      )
+    },
+  )
+  (outcome, List.join(file.lines, "\n"))
+}
+
+fn read(text: String) -> List[Tick] {
+  Record.read(text) escape {
+    BadRecord(line:) -> panic("line #{line} of #{text}")
+  }
+}
+
+fn compare(seed: Int, n: Int, wrong: List[String]) -> List[String] uses { Async } {
+  if n == 0 {
+    wrong
+  } else {
+    (s, tree) = random_tree(rand(seed), 1 + seed % 3)
+    (outcome, text) = record(tree, s)
+    ticks = read(text)
+    again = Record.replay(tree, ticks)
+    same = again.ticks == ticks && again.outcome == Some(outcome) && again.unanswered == []
+    compare(
+      seed + 1,
+      n - 1,
+      if same {
+        wrong
+      } else {
+        [
+          "#{Lib.render(tree, Lib.unstarted())}\n#{text}\n#{outcome} #{again.outcome} #{again.unanswered} first #{Record.differs(tree, ticks)}",
+          ..wrong,
+        ]
+      },
+    )
+  }
+}
+
+@test
+fn random_runs_can_be_run_again() {
+  wrong = compare(1, 1500, [])
+  shortest = List.fold(
+    wrong,
+    from: "",
+    f: |a, b| if a == "" || String.length(b) < String.length(a) { b } else { a },
+  )
+  if List.length(wrong) > 0 { panic("#{List.length(wrong)} differ\n#{shortest}") } else { () }
+}
+
+fn patrol() -> Node[Step[{ Clock, State[World], Ticker }]] {
+  Lib.guard(
+    "ok",
+    || {
+      world <- State[World]
+      world.update(|w| World(tick: w.tick + 1, ..w))
+      world.get().tick < 3
+    },
+    Lib.action("go", || {
+      ticker <- Ticker
+      loop again() {
+        ticker.next()
+        again()
+      }
+    }),
+  )
+}
+
+@test
+fn a_tick_can_be_drawn() {
+  (outcome, text) = record(patrol(), 7)
+  assert outcome == Stopped(reason: "ok is false")
+  ticks = read(text)
+  assert List.map(ticks, |t| Record.draw(patrol(), t))
+    == [
+      "tick 0\n▶ ok? [Guard]\n  ▶ go\n  seed = 7",
+      "tick 1\n▶ ok? [Guard]\n  ▶ go\n  seed = 7",
+      "tick 2\n✗ ok? [Guard]\n  ■ go\n  ok is false\n  seed = 7",
+    ]
+}
+
+@test
+fn a_cut_record_is_still_of_use() {
+  (_, text) = record(patrol(), 7)
+  first = String.split(text, "\n") |> List.take(2) |> List.join("\n")
+  again = Record.replay(patrol(), read(first))
+  assert List.length(again.ticks) == 2
+  assert again.outcome == None
+  got = {
+    _ = Record.read("#{first}\n{\"tick\": 2, \"answ")
+    0
+  } escape {
+    BadRecord(line:) -> line
+  }
+  assert got == 3
+}
+
+@test
+fn a_changed_tree_is_noticed() {
+  (_, text) = record(patrol(), 7)
+  assert Record.differs(patrol(), read(text)) == None
+  assert Record.differs(Lib.timeout("t", 1, patrol()), read(text)) == Some(0)
+  assert Record.differs(Lib.sequence("s", [Lib.condition("new", || True)]), read(text)) == Some(0)
+}
+
+# The first branch waits for the clock and fails after the second one has succeeded.
+@test
+fn the_order_in_a_tick_is_kept() {
+  tree = Lib.parallel(
+    "p",
+    [
+      Lib.action("late", || {
+        clock <- Clock
+        clock.sleep(5)
+        fail Failed(reason: "late")
+      }),
+      Lib.action("early", || {
+        clock <- Clock
+        clock.sleep(2)
+      }),
+    ],
+  )
+  (_, text) = record(tree, 1)
+  assert Record.differs(tree, read(text)) == None
+  assert List.map(read(text), |t| List.map(t.answers, |a| a.path)) == [["0/1", "0/0"]]
+}
+
+# The second branch has started when the first one fails.
+@test
+fn what_had_started_is_kept() {
+  tree = Lib.parallel(
+    "p",
+    [
+      Lib.action("late", || {
+        clock <- Clock
+        clock.sleep(5)
+        fail Failed(reason: "late")
+      }),
+      Lib.action("other", || {
+        clock <- Clock
+        clock.sleep(100)
+      }),
+    ],
+  )
+  (_, text) = record(tree, 1)
+  assert Record.differs(tree, read(text)) == None
+}

@@ -2,6 +2,7 @@
 ## may change on every tick and actions may go on, succeed or fail; every combination is followed
 ## until no new state is left.
 import Lib.{
+  About,
   Action,
   Condition,
   Failed,
@@ -24,8 +25,12 @@ import Std.Map.{Map}
 import Std.State.{State}
 import Std.Task
 
-## "While `condition` is `value`, `action` does not move."
-pub type Rule(action: String, condition: String, value: Bool) derive Eq, Show
+pub enum Rule {
+  ## While `condition` is `value`, `action` does not move.
+  Never(action: String, condition: String, value: Bool)
+  ## No node reads a key of the blackboard before it has a value. `given` have one from the start.
+  Written(given: List[String])
+} derive Eq, Show
 
 ## No action of the tree has this name.
 pub error UnknownAction(name: String) derive Eq, Show
@@ -47,24 +52,31 @@ pub enum Report {
   ## No rule can be broken. `unreached` are the nodes that no run reaches, `unused` the conditions
   ## of the rules that the tree never looks at.
   Holds(states: Int, unreached: List[String], unused: List[String])
-  Broken(rule: Rule, trace: List[Moment], unused: List[String])
+  ## `why` says what happens in the last tick of `trace`.
+  Broken(rule: Rule, why: String, trace: List[Moment], unused: List[String])
   ## There are more than `limit` states: nothing is known.
   GaveUp(limit: Int)
 }
 
 pub fn never(action: String, condition: String, value: Bool) -> Rule {
-  Rule(action:, condition:, value:)
+  Never(action:, condition:, value:)
+}
+
+## An action is taken to read its keys whenever it moves, and to have written its keys when it
+## succeeds. What the branches of a Parallel write in a tick is not there for the others in that tick.
+pub fn written(given: List[String]) -> Rule {
+  Written(given:)
 }
 
 # ---- the tree without its leaves
 
 enum Plan {
-  Act(path: String, name: String)
-  Cond(path: String, name: String)
+  Act(path: String, name: String, about: About)
+  Cond(path: String, name: String, about: About)
   Seq(path: String, cs: List[Plan])
   Fall(path: String, cs: List[Plan])
   Par(path: String, cs: List[Plan])
-  Grd(path: String, name: String, c: Plan)
+  Grd(path: String, name: String, about: About, c: Plan)
   Tmo(path: String, n: Int, c: Plan)
   Rty(path: String, n: Int, c: Plan)
   Inv(path: String, c: Plan)
@@ -73,16 +85,16 @@ enum Plan {
 
 fn plan_of[A](node: Node[A], path: String) -> Plan {
   node match {
-    Action(name:, ..)            -> Act(path:, name:)
-    Condition(name:, ..)         -> Cond(path:, name:)
-    Sequence(children:, ..)      -> Seq(path:, cs: plans_of(children, path))
-    Fallback(children:, ..)      -> Fall(path:, cs: plans_of(children, path))
-    Parallel(children:, ..)      -> Par(path:, cs: plans_of(children, path))
-    Guard(name:, child:, ..)     -> Grd(path:, name:, c: plan_of(child, "#{path}/0"))
-    Timeout(ticks:, child:, ..)  -> Tmo(path:, n: ticks, c: plan_of(child, "#{path}/0"))
-    Retry(attempts:, child:, ..) -> Rty(path:, n: attempts, c: plan_of(child, "#{path}/0"))
-    Inverter(child:, ..)         -> Inv(path:, c: plan_of(child, "#{path}/0"))
-    Force(success:, child:, ..)  -> Frc(path:, ok: success, c: plan_of(child, "#{path}/0"))
+    Action(name:, about:, ..)        -> Act(path:, name:, about:)
+    Condition(name:, about:, ..)     -> Cond(path:, name:, about:)
+    Sequence(children:, ..)          -> Seq(path:, cs: plans_of(children, path))
+    Fallback(children:, ..)          -> Fall(path:, cs: plans_of(children, path))
+    Parallel(children:, ..)          -> Par(path:, cs: plans_of(children, path))
+    Guard(name:, about:, child:, ..) -> Grd(path:, name:, about:, c: plan_of(child, "#{path}/0"))
+    Timeout(ticks:, child:, ..)      -> Tmo(path:, n: ticks, c: plan_of(child, "#{path}/0"))
+    Retry(attempts:, child:, ..)     -> Rty(path:, n: attempts, c: plan_of(child, "#{path}/0"))
+    Inverter(child:, ..)             -> Inv(path:, c: plan_of(child, "#{path}/0"))
+    Force(success:, child:, ..)      -> Frc(path:, ok: success, c: plan_of(child, "#{path}/0"))
   }
 }
 
@@ -95,16 +107,16 @@ fn plans_of[A](nodes: List[Node[A]], path: String) -> List[Plan] {
 # (paths, action names, condition names)
 fn names(p: Plan) -> (List[String], List[String], List[String]) {
   p match {
-    Act(path:, name:)     -> ([path], [name], [])
-    Cond(path:, name:)    -> ([path], [], [name])
-    Seq(path:, cs:)       -> names_all(path, [], cs)
-    Fall(path:, cs:)      -> names_all(path, [], cs)
-    Par(path:, cs:)       -> names_all(path, [], cs)
-    Grd(path:, name:, c:) -> names_all(path, [name], [c])
-    Tmo(path:, c:, ..)    -> names_all(path, [], [c])
-    Rty(path:, c:, ..)    -> names_all(path, [], [c])
-    Inv(path:, c:)        -> names_all(path, [], [c])
-    Frc(path:, c:, ..)    -> names_all(path, [], [c])
+    Act(path:, name:, ..)     -> ([path], [name], [])
+    Cond(path:, name:, ..)    -> ([path], [], [name])
+    Seq(path:, cs:)           -> names_all(path, [], cs)
+    Fall(path:, cs:)          -> names_all(path, [], cs)
+    Par(path:, cs:)           -> names_all(path, [], cs)
+    Grd(path:, name:, c:, ..) -> names_all(path, [name], [c])
+    Tmo(path:, c:, ..)        -> names_all(path, [], [c])
+    Rty(path:, c:, ..)        -> names_all(path, [], [c])
+    Inv(path:, c:)            -> names_all(path, [], [c])
+    Frc(path:, c:, ..)        -> names_all(path, [], [c])
   }
 }
 
@@ -134,7 +146,11 @@ enum Live {
   Again(n: Int, now: Bool)
 } derive Eq, Ord
 
-type Info(moves: List[Move], reached: List[String])
+# A node reads `key`, and nothing before it in the same tick has written it.
+type Need(key: String, name: String)
+
+# `wrote` are the keys that certainly have a value afterwards.
+type Info(moves: List[Move], reached: List[String], needs: List[Need], wrote: List[String])
 
 enum Res {
   End(ok: Bool, info: Info)
@@ -144,11 +160,25 @@ enum Res {
 type Facts(values: Map[String, Bool])
 
 fn nothing() -> Info {
-  Info(moves: [], reached: [])
+  Info(moves: [], reached: [], needs: [], wrote: [])
 }
 
 fn plus(a: Info, b: Info) -> Info {
-  Info(moves: List.append(a.moves, b.moves), reached: List.append(a.reached, b.reached))
+  Info(
+    moves: List.append(a.moves, b.moves),
+    reached: List.append(a.reached, b.reached),
+    needs: List.append(a.needs, List.filter(b.needs, |n| !has(a.wrote, n.key))),
+    wrote: List.append(a.wrote, b.wrote),
+  )
+}
+
+# Both in one tick, in no order.
+fn beside(a: Info, b: Info) -> Info {
+  Info(needs: List.append(a.needs, b.needs), ..plus(a, b))
+}
+
+fn looks(name: String, about: About) -> Info {
+  Info(needs: List.map(about.reads, |key| Need(key:, name:)), ..nothing())
 }
 
 fn info_of(r: Res) -> Info {
@@ -187,48 +217,58 @@ fn force(r: Res, ok: Bool) -> Res {
 }
 
 fn unsure(info: Info) -> Info {
-  Info(moves: List.map(info.moves, |m| Move(sure: False, ..m)), ..info)
+  Info(moves: List.map(info.moves, |m| Move(sure: False, ..m)), wrote: [], ..info)
 }
 
 fn holds(facts: Facts, name: String) -> Bool {
   Map.get(facts.values, name) |> Option.or(False)
 }
 
-fn move(path: String, name: String) -> List[Res] {
-  info = |did| Info(moves: [Move(path:, name:, did:, sure: True)], reached: [])
-  [
-    Go(live: Moving, info: info(Continued)),
-    End(ok: True, info: info(Completed)),
-    End(ok: False, info: info(Errored)),
-  ]
+fn move(path: String, name: String, about: About) -> List[Res] {
+  info = |did| Info(
+    moves: [Move(path:, name:, did:, sure: True)],
+    wrote: if did == Completed { about.writes } else { [] },
+    ..looks(name, about),
+  )
+  List.flat_map(
+    [
+      if about.instant { [] } else { [Go(live: Moving, info: info(Continued))] },
+      [End(ok: True, info: info(Completed))],
+      if about.certain { [] } else { [End(ok: False, info: info(Errored))] },
+    ],
+    |rs| rs,
+  )
 }
 
 # Starts a node while actions move.
 fn begin(p: Plan, facts: Facts) -> List[Res] {
   p match {
-    Act(path:, name:)   -> reach(path, move(path, name))
-    Cond(path:, name:)  -> reach(path, [End(ok: holds(facts, name), info: nothing())])
+    Act(path:, name:, about:) -> reach(path, move(path, name, about))
+    Cond(path:, name:, about:) -> reach(
+      path,
+      [End(ok: holds(facts, name), info: looks(name, about))],
+    )
     Seq(path:, cs:)     -> reach(path, next(cs, 0, True, facts))
     Fall(path:, cs:)    -> reach(path, next(cs, 0, False, facts))
     Par(path:, cs:)     -> reach(path, List.map(each_of(List.map(cs, |c| begin(c, facts))), join))
-    Grd(path:, name:, c:) -> reach(
+    Grd(path:, name:, about:, c:) -> reach(
       path,
-      if holds(facts, name) {
-        List.map(begin(c, facts), |r| wrap(r, |l| Under(cur: l)))
-      } else {
-        [End(ok: False, info: nothing())]
-      },
+      List.map(
+        if holds(facts, name) {
+          List.map(begin(c, facts), |r| wrap(r, |l| Under(cur: l)))
+        } else {
+          [End(ok: False, info: nothing())]
+        },
+        |r| after(looks(name, about), r),
+      ),
     )
     Tmo(path:, n:, c:) -> reach(
       path,
-      List.map(
-        begin(c, facts),
-        |r| if n > 0 {
-          wrap(r, |l| Left(n:, cur: l))
-        } else {
-          End(ok: False, info: unsure(info_of(r)))
-        },
-      ),
+      if n > 0 {
+        List.map(begin(c, facts), |r| wrap(r, |l| Left(n:, cur: l)))
+      } else {
+        [End(ok: False, info: nothing())]
+      },
     )
     Rty(path:, n:, c:)  -> reach(path, List.map(begin(c, facts), |r| attempt(r, n, False)))
     Inv(path:, c:)      -> reach(path, List.map(begin(c, facts), flip))
@@ -237,7 +277,7 @@ fn begin(p: Plan, facts: Facts) -> List[Res] {
 }
 
 fn reach(path: String, rs: List[Res]) -> List[Res] {
-  List.map(rs, |r| after(Info(moves: [], reached: [path]), r))
+  List.map(rs, |r| after(Info(reached: [path], ..nothing()), r))
 }
 
 # Starts child `i` of a Sequence (`go_on` True) or a Fallback (`go_on` False).
@@ -277,7 +317,7 @@ fn failed(r: Res) -> Bool {
 fn join(rs: List[Res]) -> Res {
   failures = List.length(List.filter(rs, failed))
   info = List.fold(rs, from: nothing(), f: |acc, r| {
-    plus(
+    beside(
       acc,
       if failures == 0 || (failures == 1 && failed(r)) { info_of(r) } else { unsure(info_of(r)) },
     )
@@ -330,11 +370,14 @@ fn watch(p: Plan, live: Live, facts: Facts) -> Res {
         |(c, l)| if l == Over { End(ok: True, info: nothing()) } else { watch(c, l, facts) },
       ),
     )
-    (Grd(name:, c:, ..), Under(cur:)) -> if holds(facts, name) {
-      wrap(watch(c, cur, facts), |l| Under(cur: l))
-    } else {
-      End(ok: False, info: nothing())
-    }
+    (Grd(name:, about:, c:, ..), Under(cur:)) -> after(
+      looks(name, about),
+      if holds(facts, name) {
+        wrap(watch(c, cur, facts), |l| Under(cur: l))
+      } else {
+        End(ok: False, info: nothing())
+      },
+    )
     (Tmo(c:, ..), Left(n:, cur:)) -> if n > 1 {
       wrap(watch(c, cur, facts), |l| Left(n: n - 1, cur: l))
     } else {
@@ -365,7 +408,7 @@ fn watch_at(cs: List[Plan], i: Int, cur: Live, go_on: Bool, facts: Facts) -> Res
 fn act(p: Plan, live: Live, facts: Facts) -> List[Res] {
   (p, live) match {
     (_, Fresh)                    -> begin(p, facts)
-    (Act(path:, name:), _)        -> move(path, name)
+    (Act(path:, name:, about:), _) -> move(path, name, about)
     (Seq(cs:, ..), At(i:, cur:))  -> act_at(cs, i, cur, True, facts)
     (Fall(cs:, ..), At(i:, cur:)) -> act_at(cs, i, cur, False, facts)
     (Par(cs:, ..), All(cs: lives)) -> List.map(
@@ -405,68 +448,94 @@ fn tick(p: Plan, live: Live, facts: Facts) -> List[Res] {
 
 # ---- every state
 
-type Way(live: Live, back: List[Moment])
+# `written` are the keys that have a value, in order. It stays empty if no rule needs it.
+type Spot(live: Live, written: List[String]) derive Eq, Ord
 
-type Found(rule: Rule, trace: List[Moment], sure: Bool)
+type Way(spot: Spot, back: List[Moment])
+
+type Found(rule: Rule, why: String, trace: List[Moment], sure: Bool)
 
 type Search(
-  seen: Map[Live, Bool],
+  seen: Map[Spot, Bool],
   reached: Map[String, Bool],
   next: List[Way],
   found: Option[Found],
+)
+
+# What stays the same during a search.
+type Job(
+  plan: Plan,
+  rules: List[Rule],
+  keys: Bool,
+  worlds: List[Facts],
+  limit: Int,
+  paths: List[String],
+  unused: List[String],
 )
 
 ## Checks `rules` on every way `tree` can run. The actions and conditions are not run: a condition
 ## is known by its name, and has one value in a tick wherever it is used. `limit` is the most states
 ## to look at. A `Broken` has a trace with the fewest ticks.
 pub fn check[A](tree: Node[A], rules: List[Rule], limit: Int) -> Report fails UnknownAction {
-  p = plan_of(tree, "0")
-  (paths, actions, conditions) = names(p)
-  List.each(rules, |r| if has(actions, r.action) { () } else { fail UnknownAction(name: r.action) })
-  unused = unique(List.map(rules, |r| r.condition)) |> List.filter(|c| !has(conditions, c))
-  worlds = values_of(unique(List.append(conditions, List.map(rules, |r| r.condition))))
-  start = Search(
-    seen: Map.empty(),
-    reached: Map.empty(),
-    next: [Way(live: Fresh, back: [])],
-    found: None,
+  plan = plan_of(tree, "0")
+  (paths, actions, conditions) = names(plan)
+  asked = List.flat_map(
+    rules,
+    |r| r match {
+      Never(action:, condition:, ..) -> if has(actions, action) {
+        [condition]
+      } else {
+        fail UnknownAction(name: action)
+      }
+      Written(..) -> []
+    },
   )
-  levels(p, rules, worlds, limit, paths, unused, start)
+  given = List.flat_map(
+    rules,
+    |r| r match {
+      Written(given:) -> given
+      _               -> []
+    },
+  )
+  job = Job(
+    plan:,
+    rules:,
+    keys: List.any(
+      rules,
+      |r| r match {
+        Written(..) -> True
+        _           -> False
+      },
+    ),
+    worlds: values_of(unique(List.append(conditions, asked))),
+    limit:,
+    paths:,
+    unused: List.filter(unique(asked), |c| !has(conditions, c)),
+  )
+  start = Way(spot: Spot(live: Fresh, written: unique(given)), back: [])
+  levels(job, Search(seen: Map.empty(), reached: Map.empty(), next: [start], found: None))
 }
 
-fn levels(
-  p: Plan,
-  rules: List[Rule],
-  worlds: List[Facts],
-  limit: Int,
-  paths: List[String],
-  unused: List[String],
-  s: Search,
-) -> Report {
+fn levels(job: Job, s: Search) -> Report {
   s.found match {
-    Some(f) -> Broken(rule: f.rule, trace: List.reverse(f.trace), unused:)
-    None -> if Map.size(s.seen) > limit {
-      GaveUp(limit:)
+    Some(f) -> Broken(rule: f.rule, why: f.why, trace: List.reverse(f.trace), unused: job.unused)
+    None -> if Map.size(s.seen) > job.limit {
+      GaveUp(limit: job.limit)
     } else {
       s.next match {
         [] -> Holds(
           states: Map.size(s.seen),
-          unreached: List.filter(paths, |path| Map.get(s.reached, path) == None),
-          unused:,
+          unreached: List.filter(job.paths, |path| Map.get(s.reached, path) == None),
+          unused: job.unused,
         )
         ways -> levels(
-          p,
-          rules,
-          worlds,
-          limit,
-          paths,
-          unused,
+          job,
           List.fold(ways, from: Search(next: [], ..s), f: |acc, way| {
-            List.fold(worlds, from: acc, f: |acc2, facts| {
+            List.fold(job.worlds, from: acc, f: |acc2, facts| {
               List.fold(
-                tick(p, way.live, facts),
+                tick(job.plan, way.spot.live, facts),
                 from: acc2,
-                f: |acc3, r| visit(acc3, way, facts, rules, r),
+                f: |acc3, r| visit(acc3, job, way, facts, r),
               )
             })
           }),
@@ -476,40 +545,67 @@ fn levels(
   }
 }
 
-fn visit(s: Search, way: Way, facts: Facts, rules: List[Rule], r: Res) -> Search {
+fn visit(s: Search, job: Job, way: Way, facts: Facts, r: Res) -> Search {
   info = info_of(r)
   reached = List.fold(info.reached, from: s.reached, f: |m, path| Map.insert(m, path, True))
   trace = [Moment(facts: facts.values, moves: info.moves), ..way.back]
-  s2 = Search(
-    reached:,
-    found: better(
-      s.found,
-      List.fold(rules, from: None, f: |f, rule| better(f, broken(rule, facts, info, trace))),
-    ),
-    ..s,
+  found = List.fold(
+    job.rules,
+    from: s.found,
+    f: |f, rule| better(f, broken(rule, way.spot.written, facts, info, trace)),
   )
+  s2 = Search(reached:, found:, ..s)
   r match {
     End(..) -> s2
-    Go(live:, ..) -> if Map.get(s2.seen, live) == None {
-      Search(
-        seen: Map.insert(s2.seen, live, True),
-        next: [Way(live:, back: trace), ..s2.next],
-        ..s2,
-      )
-    } else {
-      s2
+    Go(live:, ..) -> {
+      written = if job.keys { unique(List.append(way.spot.written, info.wrote)) } else { [] }
+      spot = Spot(live:, written:)
+      if Map.get(s2.seen, spot) == None {
+        Search(
+          seen: Map.insert(s2.seen, spot, True),
+          next: [Way(spot:, back: trace), ..s2.next],
+          ..s2,
+        )
+      } else {
+        s2
+      }
     }
   }
 }
 
-fn broken(rule: Rule, facts: Facts, info: Info, trace: List[Moment]) -> Option[Found] {
-  if holds(facts, rule.condition) != rule.value {
-    None
-  } else {
-    moved = List.filter(info.moves, |m| m.name == rule.action)
-    moved match {
+fn broken(
+  rule: Rule,
+  written: List[String],
+  facts: Facts,
+  info: Info,
+  trace: List[Moment],
+) -> Option[Found] {
+  rule match {
+    Never(action:, condition:, value:) -> if holds(facts, condition) != value {
+      None
+    } else {
+      List.filter(info.moves, |m| m.name == action) match {
+        [] -> None
+        moved -> Some(
+          Found(
+            rule:,
+            why: "#{action} moves while #{condition} is #{value}",
+            trace:,
+            sure: List.any(moved, |m| m.sure),
+          ),
+        )
+      }
+    }
+    Written(..) -> List.filter(info.needs, |n| !has(written, n.key)) match {
       [] -> None
-      _  -> Some(Found(rule:, trace:, sure: List.length(List.filter(moved, |m| m.sure)) > 0))
+      [n, ..] -> Some(
+        Found(
+          rule:,
+          why: "#{n.name} reads {#{n.key}}, which may have no value yet",
+          trace:,
+          sure: True,
+        ),
+      )
     }
   }
 }
@@ -558,7 +654,7 @@ pub fn describe(report: Report) -> String {
       "\n",
     )
     GaveUp(limit:) -> "gave up after #{limit} states"
-    Broken(rule:, trace:, unused:) -> {
+    Broken(why:, trace:, unused:, ..) -> {
       lines = List.range(0, List.length(trace))
         |> List.zip(trace)
         |> List.map(|(i, m)| {
@@ -566,13 +662,7 @@ pub fn describe(report: Report) -> String {
           moves = List.map(m.moves, |x| "#{x.name} #{word(x)}")
           "  tick #{i}: #{String.join(facts, ", ")} | #{String.join(moves, ", ")}"
         })
-      String.join(
-        [
-          "broken: #{rule.action} moves while #{rule.condition} is #{rule.value}",
-          ..List.append(lines, List.map(unused, unused_line)),
-        ],
-        "\n",
-      )
+      String.join(["broken: #{why}", ..List.append(lines, List.map(unused, unused_line))], "\n")
     }
   }
 }

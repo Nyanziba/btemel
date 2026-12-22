@@ -18,14 +18,20 @@ pub effect Ticker {
 ## What a leaf runs. `R` is the effects it uses.
 pub type Step[R](run: fn() -> () fails Failed uses { R })
 
+## What is known of a leaf without running it: the keys of the blackboard it reads and writes, and
+## whether it always ends in the tick it starts (`instant`) and never fails (`certain`). `Check` uses
+## it.
+pub type About(reads: List[String], writes: List[String], instant: Bool, certain: Bool)
+  derive Eq, Show
+
 ## A tree with leaves of type `A`. The shape does not depend on the effects of the leaves.
 pub enum Node[A] {
-  Action(name: String, step: A)
-  Condition(name: String, step: A)
+  Action(name: String, step: A, about: About)
+  Condition(name: String, step: A, about: About)
   Sequence(name: String, children: List[Node[A]])
   Fallback(name: String, children: List[Node[A]])
   Parallel(name: String, children: List[Node[A]])
-  Guard(name: String, check: A, child: Node[A])
+  Guard(name: String, check: A, about: About, child: Node[A])
   Timeout(name: String, ticks: Int, child: Node[A])
   Retry(name: String, attempts: Int, child: Node[A])
   Inverter(name: String, child: Node[A])
@@ -54,12 +60,12 @@ pub type Snapshot(tick: Int, board: Board)
 # ---- building a tree
 
 pub fn action[R](name: String, run: fn() -> () fails Failed uses { R }) -> Node[Step[R]] {
-  Action(name:, step: Step(run:))
+  Action(name:, step: Step(run:), about: unknown())
 }
 
 ## Succeeds if `check` is true, once, when the node is reached.
 pub fn condition[R](name: String, check: fn() -> Bool fails {} uses { R }) -> Node[Step[R]] {
-  Condition(name:, step: checking(name, check))
+  Condition(name:, step: checking(name, check), about: unknown())
 }
 
 ## Runs `child` while `check` is true. `check` is evaluated again on every tick, before any action
@@ -69,7 +75,7 @@ pub fn guard[R](
   check: fn() -> Bool fails {} uses { R },
   child: Node[Step[R]],
 ) -> Node[Step[R]] {
-  Guard(name:, check: checking(name, check), child:)
+  Guard(name:, check: checking(name, check), about: unknown(), child:)
 }
 
 pub fn sequence[A](name: String, children: List[Node[A]]) -> Node[A] {
@@ -85,7 +91,7 @@ pub fn parallel[A](name: String, children: List[Node[A]]) -> Node[A] {
   Parallel(name:, children:)
 }
 
-## Halts `child` and fails if it is still running after `ticks` ticks.
+## Halts `child` and fails if it is still running after `ticks` ticks. With 0, `child` does not start.
 pub fn timeout[A](name: String, ticks: Int, child: Node[A]) -> Node[A] {
   Timeout(name:, ticks:, child:)
 }
@@ -99,6 +105,31 @@ pub fn retry[A](name: String, attempts: Int, child: Node[A]) -> Node[A] {
 ## Ends when `child` ends, with success or failure as `success` says.
 pub fn force[A](name: String, success: Bool, child: Node[A]) -> Node[A] {
   Force(name:, success:, child:)
+}
+
+## Nothing is known.
+pub fn unknown() -> About {
+  About(reads: [], writes: [], instant: False, certain: False)
+}
+
+## Tells `Check` which keys of the blackboard an action, a condition or a guard uses. Trees from XML
+## know it already. Other nodes stay as they are.
+pub fn touching[A](node: Node[A], reads: List[String], writes: List[String]) -> Node[A] {
+  node match {
+    Action(name:, step:, about:) -> Action(name:, step:, about: About(reads:, writes:, ..about))
+    Condition(name:, step:, about:) -> Condition(
+      name:,
+      step:,
+      about: About(reads:, writes:, ..about),
+    )
+    Guard(name:, check:, about:, child:) -> Guard(
+      name:,
+      check:,
+      about: About(reads:, writes:, ..about),
+      child:,
+    )
+    _                            -> node
+  }
 }
 
 ## Succeeds when `child` fails, and fails when it succeeds.
@@ -120,6 +151,21 @@ pub fn render[A](tree: Node[A], snapshot: Snapshot) -> String {
 ## The state of the node at `path`: "0" is the root, "0/1" its second child.
 pub fn status(snapshot: Snapshot, path: String) -> Status {
   look(snapshot.board, path)
+}
+
+## The state of every node that has been reached, by its path.
+pub fn statuses(snapshot: Snapshot) -> List[(String, Status)] {
+  Map.to_list(snapshot.board.statuses)
+}
+
+## The snapshot with these states: what `statuses` gave.
+pub fn snapshot(tick: Int, statuses: List[(String, Status)]) -> Snapshot {
+  Snapshot(
+    tick:,
+    board: Board(
+      statuses: List.fold(statuses, from: Map.empty(), f: |m, (k, v)| Map.insert(m, k, v)),
+    ),
+  )
 }
 
 ## The snapshot of a tree that has not started.
@@ -445,7 +491,9 @@ fn body[R](node: Node[Step[R]], path: String) -> ()
       call(check)
       watched(path, || keep(check), || exec(child, "#{path}/0"))
     }
-    Timeout(name:, ticks:, child:) -> {
+    Timeout(name:, ticks:, child:) -> if ticks <= 0 {
+      fail Failed(reason: "#{name} timed out")
+    } else {
       watched(path, || expire(name, ticks), || exec(child, "#{path}/0"))
     }
     Retry(attempts:, child:, ..) -> again(child, "#{path}/0", attempts)
