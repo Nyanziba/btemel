@@ -1,0 +1,628 @@
+## Behavior trees on tasks. A tree is data (`Node`), so it can be drawn before it runs. A node that
+## is `Running` is a task that waits in `Ticker.next`.
+import Std.Clock.{Clock}
+import Std.Map.{Map}
+import Std.Queue.{Queue, QueueClosed}
+import Std.State.{State}
+import Std.Task
+
+## The failure of a node. Every action fails with this error only.
+pub error Failed(reason: String) derive Eq, Show
+
+## The wait between two steps of an action.
+pub effect Ticker {
+  ## Waits for the next tick.
+  suspend fn next() -> ()
+}
+
+## What a leaf runs. `R` is the effects it uses.
+pub type Step[R](run: fn() -> () fails Failed uses { R })
+
+## A tree with leaves of type `A`. The shape does not depend on the effects of the leaves.
+pub enum Node[A] {
+  Action(name: String, step: A)
+  Condition(name: String, step: A)
+  Sequence(name: String, children: List[Node[A]])
+  Fallback(name: String, children: List[Node[A]])
+  Parallel(name: String, children: List[Node[A]])
+  Guard(name: String, check: A, child: Node[A])
+  Timeout(name: String, ticks: Int, child: Node[A])
+  Retry(name: String, attempts: Int, child: Node[A])
+  Inverter(name: String, child: Node[A])
+  Force(name: String, success: Bool, child: Node[A])
+}
+
+pub enum Status {
+  Idle
+  Running
+  Success
+  Failure
+  Halted
+} derive Eq, Show
+
+## How a tree ended.
+pub enum Outcome {
+  Succeeded
+  Stopped(reason: String)
+} derive Eq, Show
+
+type Board(statuses: Map[String, Status])
+
+## The state of a tree at the end of a tick.
+pub type Snapshot(tick: Int, board: Board)
+
+# ---- building a tree
+
+pub fn action[R](name: String, run: fn() -> () fails Failed uses { R }) -> Node[Step[R]] {
+  Action(name:, step: Step(run:))
+}
+
+## Succeeds if `check` is true, once, when the node is reached.
+pub fn condition[R](name: String, check: fn() -> Bool fails {} uses { R }) -> Node[Step[R]] {
+  Condition(name:, step: checking(name, check))
+}
+
+## Runs `child` while `check` is true. `check` is evaluated again on every tick, before any action
+## moves; when it is false, `child` is halted and the node fails.
+pub fn guard[R](
+  name: String,
+  check: fn() -> Bool fails {} uses { R },
+  child: Node[Step[R]],
+) -> Node[Step[R]] {
+  Guard(name:, check: checking(name, check), child:)
+}
+
+pub fn sequence[A](name: String, children: List[Node[A]]) -> Node[A] {
+  Sequence(name:, children:)
+}
+
+pub fn fallback[A](name: String, children: List[Node[A]]) -> Node[A] {
+  Fallback(name:, children:)
+}
+
+## Runs all children at once. Succeeds when all succeed; the first failure halts the rest.
+pub fn parallel[A](name: String, children: List[Node[A]]) -> Node[A] {
+  Parallel(name:, children:)
+}
+
+## Halts `child` and fails if it is still running after `ticks` ticks.
+pub fn timeout[A](name: String, ticks: Int, child: Node[A]) -> Node[A] {
+  Timeout(name:, ticks:, child:)
+}
+
+## Runs `child` again when it fails, up to `attempts` times in all. The next attempt starts in the tick
+## after the failure, with every node below shown as `Idle` again. `child` runs at least once.
+pub fn retry[A](name: String, attempts: Int, child: Node[A]) -> Node[A] {
+  Retry(name:, attempts:, child:)
+}
+
+## Ends when `child` ends, with success or failure as `success` says.
+pub fn force[A](name: String, success: Bool, child: Node[A]) -> Node[A] {
+  Force(name:, success:, child:)
+}
+
+## Succeeds when `child` fails, and fails when it succeeds.
+pub fn inverter[A](name: String, child: Node[A]) -> Node[A] {
+  Inverter(name:, child:)
+}
+
+fn checking[R](name: String, check: fn() -> Bool fails {} uses { R }) -> Step[R] {
+  Step(run: || if check() { () } else { fail Failed(reason: "#{name} is false") })
+}
+
+# ---- drawing a tree
+
+## One line per node. A node that has not been reached is `Idle`.
+pub fn render[A](tree: Node[A], snapshot: Snapshot) -> String {
+  lines(tree, "0", "", snapshot.board) |> List.join("\n")
+}
+
+## The state of the node at `path`: "0" is the root, "0/1" its second child.
+pub fn status(snapshot: Snapshot, path: String) -> Status {
+  look(snapshot.board, path)
+}
+
+## The snapshot of a tree that has not started.
+pub fn unstarted() -> Snapshot {
+  Snapshot(tick: 0, board: Board(statuses: Map.empty()))
+}
+
+fn look(board: Board, path: String) -> Status {
+  Map.get(board.statuses, path) |> Option.or(Idle)
+}
+
+fn lines[A](node: Node[A], path: String, indent: String, board: Board) -> List[String] {
+  (label, children) = describe(node)
+  below = List.range(0, List.length(children))
+    |> List.zip(children)
+    |> List.flat_map(|(i, child)| lines(child, "#{path}/#{i}", "#{indent}  ", board))
+  ["#{indent}#{mark(look(board, path))} #{label}", ..below]
+}
+
+fn describe[A](node: Node[A]) -> (String, List[Node[A]]) {
+  node match {
+    Action(name:, ..)              -> (name, [])
+    Condition(name:, ..)           -> ("#{name}?", [])
+    Sequence(name:, children:)     -> ("#{name} [Sequence]", children)
+    Fallback(name:, children:)     -> ("#{name} [Fallback]", children)
+    Parallel(name:, children:)     -> ("#{name} [Parallel]", children)
+    Guard(name:, child:, ..)       -> ("#{name}? [Guard]", [child])
+    Timeout(name:, ticks:, child:) -> ("#{name} [Timeout #{ticks}]", [child])
+    Retry(name:, attempts:, child:) -> ("#{name} [Retry #{attempts}]", [child])
+    Inverter(name:, child:)        -> ("#{name} [Inverter]", [child])
+    Force(name:, success:, child:) -> (
+      "#{name} [Force #{if success { "success" } else { "failure" }}]",
+      [child],
+    )
+  }
+}
+
+fn mark(status: Status) -> String {
+  status match {
+    Idle    -> "·"
+    Running -> "▶"
+    Success -> "✓"
+    Failure -> "✗"
+    Halted  -> "■"
+  }
+}
+
+# ---- waiting for a tick
+
+type Token()
+
+# Sent when every watcher waits.
+type Settled()
+
+# Who waits: an action, a node that has not started, or the watcher of a Guard or a Timeout.
+enum Role {
+  Act
+  Start
+  Watch
+}
+
+# A waiter waits in the slot of the tick it started to wait in, so a branch that starts during a
+# tick is not woken again by the same tick.
+#
+# `checking` is True while the guards of a tick are checked. A node that is reached in that time
+# starts after it (`Start`), since a guard further out may be about to halt it.
+#
+# A node that runs its children in tasks of their own is in `crossing` from the end of the child
+# that decides its result until it has unwound. The siblings are interrupted only in that time.
+type Pulse(
+  tick: Int,
+  checking: Bool,
+  waiting: Map[String, Int],
+  watchers: Int,
+  ended: Map[String, Int],
+  crossing: Map[String, Bool],
+)
+
+fn slot(role: Role, tick: Int) -> String {
+  side = if tick % 2 == 0 { "even" } else { "odd" }
+  role match {
+    Act   -> "act-#{side}"
+    Start -> "start"
+    Watch -> "watch-#{side}"
+  }
+}
+
+fn count(pulse: Pulse, key: String) -> Int {
+  Map.get(pulse.waiting, key) |> Option.or(0)
+}
+
+effect Gate {
+  suspend fn pass(role: Role) -> ()
+  suspend fn open(role: Role, tick: Int) -> ()
+  ## Waits until every watcher that is left waits again.
+  suspend fn settle() -> ()
+}
+
+handler Gates(
+  act_even: use Queue[Token],
+  act_odd: use Queue[Token],
+  watch_even: use Queue[Token],
+  watch_odd: use Queue[Token],
+  fresh: use Queue[Token],
+): Gate {
+  init(
+    act_even: use Queue[Token],
+    act_odd: use Queue[Token],
+    watch_even: use Queue[Token],
+    watch_odd: use Queue[Token],
+    fresh: use Queue[Token],
+  ) {
+    Self(act_even:, act_odd:, watch_even:, watch_odd:, fresh:)
+  }
+
+  suspend fn pass(role, resume) {
+    pulse <- State[Pulse]
+    tick = pulse.get().tick
+    with Waiting(key: slot(role, tick)) {
+      {
+        _ = (role, tick % 2) match {
+          (Act, 0)   -> self.act_even.take()
+          (Act, _)   -> self.act_odd.take()
+          (Start, _) -> self.fresh.take()
+          (Watch, 0) -> self.watch_even.take()
+          (Watch, _) -> self.watch_odd.take()
+        }
+        ()
+      } escape {
+        QueueClosed -> ()
+      }
+    }
+    resume(())
+  }
+
+  suspend fn open(role, tick, resume) {
+    pulse <- State[Pulse]
+    loop again(left: count(pulse.get(), slot(role, tick))) {
+      if left == 0 {
+        ()
+      } else {
+        _ = (role, tick % 2) match {
+          (Act, 0)   -> self.act_even.try_offer(Token())
+          (Act, _)   -> self.act_odd.try_offer(Token())
+          (Start, _) -> self.fresh.try_offer(Token())
+          (Watch, 0) -> self.watch_even.try_offer(Token())
+          (Watch, _) -> self.watch_odd.try_offer(Token())
+        }
+        again(left - 1)
+      }
+    }
+    resume(())
+  }
+
+  suspend fn settle(resume) {
+    pulse <- State[Pulse]
+    settled <- Queue[Settled]
+    loop again() {
+      if is_settled(pulse.get()) {
+        ()
+      } else {
+        _ = settled.take() escape {
+          QueueClosed -> Settled()
+        }
+        again()
+      }
+    }
+    resume(())
+  }
+}
+
+fn is_settled(pulse: Pulse) -> Bool {
+  count(pulse, slot(Watch, pulse.tick)) >= pulse.watchers && Map.size(pulse.crossing) == 0
+}
+
+effect Counted {
+  fn counted() -> ()
+}
+
+# Counts a waiter while it waits. The release also runs when the waiter is interrupted.
+handler Waiting(key: String): Counted {
+  init(key: String) {
+    pulse <- State[Pulse]
+    settled <- Queue[Settled]
+    pulse.update(|p| Pulse(waiting: Map.insert(p.waiting, key, count(p, key) + 1), ..p))
+    if is_settled(pulse.get()) { _ = settled.try_offer(Settled()) } else { () }
+    Self(key:)
+  }
+  fn counted() { () }
+  release {
+    pulse <- State[Pulse]
+    key = self.key
+    pulse.update(|p| Pulse(waiting: Map.insert(p.waiting, key, count(p, key) - 1), ..p))
+  }
+}
+
+# The time a node has children in tasks of their own, until they have unwound. `watchers` is 1 for
+# a node that watches its child.
+handler Spanning(path: String, watchers: Int): Counted {
+  init(path: String, watchers: Int) {
+    pulse <- State[Pulse]
+    pulse.update(|p| Pulse(watchers: p.watchers + watchers, ..p))
+    Self(path:, watchers:)
+  }
+  fn counted() { () }
+  release {
+    pulse <- State[Pulse]
+    settled <- Queue[Settled]
+    path = self.path
+    watchers = self.watchers
+    pulse.update(
+      |p| Pulse(
+        watchers: p.watchers - watchers,
+        ended: Map.remove(p.ended, path),
+        crossing: Map.remove(p.crossing, path),
+        ..p,
+      ),
+    )
+    if is_settled(pulse.get()) { _ = settled.try_offer(Settled()) } else { () }
+  }
+}
+
+# Runs `f` as one of the tasks of the node at `path`. The node ends with the first failure, or when
+# `needed` of its tasks have ended.
+fn part[R](path: String, needed: Int, f: fn() -> () fails Failed uses { R }) -> ()
+  fails Failed
+  uses { State[Pulse], R } {
+  pulse <- State[Pulse]
+  f() escape {
+    Failed(reason:) -> {
+      pulse.update(|p| Pulse(crossing: Map.insert(p.crossing, path, True), ..p))
+      fail Failed(reason:)
+    }
+  }
+  pulse.update(|p| {
+    ended = (Map.get(p.ended, path) |> Option.or(0)) + 1
+    if ended >= needed {
+      Pulse(
+        ended: Map.insert(p.ended, path, ended),
+        crossing: Map.insert(p.crossing, path, True),
+        ..p,
+      )
+    } else {
+      Pulse(ended: Map.insert(p.ended, path, ended), ..p)
+    }
+  })
+}
+
+handler GateTicker: Ticker {
+  suspend fn next(resume) {
+    gate <- Gate
+    gate.pass(Act)
+    resume(())
+  }
+}
+
+# ---- running a tree
+
+effect Scope {
+  fn mark(status: Status) -> ()
+}
+
+# The time a node runs. A node that leaves it without a mark was interrupted.
+handler NodeScope(path: String): Scope {
+  init(path: String) {
+    board <- State[Board]
+    board.update(|b| Board(statuses: Map.insert(b.statuses, path, Running)))
+    Self(path:)
+  }
+  fn mark(status) {
+    board <- State[Board]
+    path = self.path
+    board.update(|b| Board(statuses: Map.insert(b.statuses, path, status)))
+  }
+  release {
+    board <- State[Board]
+    path = self.path
+    if look(board.get(), path) == Running {
+      board.update(|b| Board(statuses: Map.insert(b.statuses, path, Halted)))
+    } else {
+      ()
+    }
+  }
+}
+
+fn exec[R](node: Node[Step[R]], path: String) -> ()
+  fails Failed
+  uses { Async, Gate, Queue[Settled], State[Board], State[Pulse], R } {
+  pulse <- State[Pulse]
+  gate <- Gate
+  if pulse.get().checking { gate.pass(Start) } else { () }
+  with scope = NodeScope(path:) {
+    body(node, path) escape {
+      Failed(reason:) -> {
+        scope.mark(Failure)
+        fail Failed(reason:)
+      }
+    }
+    scope.mark(Success)
+  }
+}
+
+fn body[R](node: Node[Step[R]], path: String) -> ()
+  fails Failed
+  uses { Async, Gate, Queue[Settled], State[Board], State[Pulse], R } {
+  node match {
+    Action(step:, ..)            -> call(step)
+    Condition(step:, ..)         -> call(step)
+    Sequence(children:, ..)      -> in_order(children, path, 0)
+    Fallback(name:, children:)   -> first_of(children, path, 0, "#{name} has no children")
+    Parallel(children: [], ..)   -> ()
+    Parallel(children:, ..) -> {
+      n = List.length(children)
+      parts = List.range(0, n)
+        |> List.zip(children)
+        |> List.map(|(i, child)| || part(path, n, || exec(child, "#{path}/#{i}")))
+      with Spanning(path:, watchers: 0) {
+        _ = Task.all(parts)
+        ()
+      }
+    }
+    Guard(check:, child:, ..) -> {
+      call(check)
+      watched(path, || keep(check), || exec(child, "#{path}/0"))
+    }
+    Timeout(name:, ticks:, child:) -> {
+      watched(path, || expire(name, ticks), || exec(child, "#{path}/0"))
+    }
+    Retry(attempts:, child:, ..) -> again(child, "#{path}/0", attempts)
+    Inverter(name:, child:) -> {
+      succeeded = {
+        exec(child, "#{path}/0")
+        True
+      } escape {
+        Failed(..) -> False
+      }
+      if succeeded { fail Failed(reason: "#{name}: the child succeeded") } else { () }
+    }
+    Force(name:, success:, child:) -> {
+      exec(child, "#{path}/0") escape {
+        Failed(..) -> ()
+      }
+      if success { () } else { fail Failed(reason: name) }
+    }
+  }
+}
+
+fn again[R](child: Node[Step[R]], path: String, left: Int) -> ()
+  fails Failed
+  uses { Async, Gate, Queue[Settled], State[Board], State[Pulse], R } {
+  exec(child, path) escape {
+    Failed(reason:) -> if left <= 1 {
+      fail Failed(reason:)
+    } else {
+      gate <- Gate
+      board <- State[Board]
+      gate.pass(Act)
+      board.update(
+        |b| Board(
+          statuses: Map.filter(b.statuses, |k, _| k != path && !String.starts_with(k, "#{path}/")),
+        ),
+      )
+      again(child, path, left - 1)
+    }
+  }
+}
+
+fn call[R](step: Step[R]) -> () fails Failed uses { R } {
+  run = step.run
+  run()
+}
+
+fn in_order[R](children: List[Node[Step[R]]], path: String, i: Int) -> ()
+  fails Failed
+  uses { Async, Gate, Queue[Settled], State[Board], State[Pulse], R } {
+  children match {
+    [] -> ()
+    [child, ..rest] -> {
+      exec(child, "#{path}/#{i}")
+      in_order(rest, path, i + 1)
+    }
+  }
+}
+
+fn first_of[R](children: List[Node[Step[R]]], path: String, i: Int, last: String) -> ()
+  fails Failed
+  uses { Async, Gate, Queue[Settled], State[Board], State[Pulse], R } {
+  children match {
+    [] -> fail Failed(reason: last)
+    [child, ..rest] -> exec(child, "#{path}/#{i}") escape {
+      Failed(reason:) -> first_of(rest, path, i + 1, reason)
+    }
+  }
+}
+
+# Ends with the first of the two; the other is interrupted.
+fn watched[R](
+  path: String,
+  watcher: fn() -> () fails Failed uses { R },
+  child: fn() -> () fails Failed uses { R },
+) -> () fails Failed uses { Async, Queue[Settled], State[Pulse], R } {
+  with Spanning(path:, watchers: 1) {
+    Task.race([|| part(path, 1, watcher), || part(path, 1, child)])
+  }
+}
+
+fn keep[R](check: Step[R]) -> () fails Failed uses { Gate, R } {
+  gate <- Gate
+  gate.pass(Watch)
+  call(check)
+  keep(check)
+}
+
+fn expire(name: String, ticks: Int) -> () fails Failed uses { Gate } {
+  if ticks <= 0 {
+    fail Failed(reason: "#{name} timed out")
+  } else {
+    gate <- Gate
+    gate.pass(Watch)
+    expire(name, ticks - 1)
+  }
+}
+
+type Ending(outcome: Option[Outcome])
+
+## Runs `tree` to its end, one tick every `period` milliseconds of `Clock`. `on_tick` gets the state
+## of the tree before each tick and once at the end. With `TestClock`, each tick starts only when
+## every node waits.
+pub fn run[R, S](
+  tree: Node[Step[{ Ticker, R }]],
+  period: Int,
+  on_tick: fn(Snapshot) -> () fails {} uses { S },
+) -> Outcome uses { Async, Clock, R, S } {
+  (((outcome, _), _), _) = State.run(Board(statuses: Map.empty()), || {
+    State.run(
+      Pulse(
+        tick: 0,
+        checking: False,
+        waiting: Map.empty(),
+        watchers: 0,
+        ended: Map.empty(),
+        crossing: Map.empty(),
+      ),
+      || {
+        State.run(Ending(outcome: None), || {
+          with (
+            act_even = Queue[Token](capacity: CAPACITY),
+            act_odd = Queue[Token](capacity: CAPACITY),
+          ) {
+            with (
+              watch_even = Queue[Token](capacity: CAPACITY),
+              watch_odd = Queue[Token](capacity: CAPACITY),
+              fresh = Queue[Token](capacity: CAPACITY),
+            ) {
+              with (
+                Queue[Settled](capacity: 1),
+                Gates(act_even:, act_odd:, watch_even:, watch_odd:, fresh:),
+                GateTicker,
+                tasks = Task.Group,
+              ) {
+                tasks.start(|| {
+                  result = {
+                    exec(tree, "0")
+                    Succeeded
+                  } escape {
+                    Failed(reason:) -> Stopped(reason:)
+                  }
+                  ending <- State[Ending]
+                  ending.set(Ending(outcome: Some(result)))
+                })
+                drive(period, on_tick)
+              }
+            }
+          }
+        })
+      },
+    )
+  })
+  outcome
+}
+
+const CAPACITY: Int = 10000
+
+fn drive[S](period: Int, on_tick: fn(Snapshot) -> () fails {} uses { S }) -> Outcome
+  uses { Clock, Gate, State[Board], State[Ending], State[Pulse], S } {
+  clock <- Clock
+  board <- State[Board]
+  ending <- State[Ending]
+  pulse <- State[Pulse]
+  clock.sleep(period)
+  before = pulse.get().tick
+  on_tick(Snapshot(tick: before, board: board.get()))
+  ending.get().outcome match {
+    Some(outcome) -> outcome
+    None -> {
+      gate <- Gate
+      pulse.update(|p| Pulse(tick: before + 1, checking: True, ..p))
+      gate.open(Watch, before)
+      gate.settle()
+      pulse.update(|p| Pulse(checking: False, ..p))
+      gate.open(Act, before)
+      gate.open(Start, before)
+      drive(period, on_tick)
+    }
+  }
+}

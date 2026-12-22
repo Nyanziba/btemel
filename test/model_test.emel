@@ -1,0 +1,415 @@
+## Runs random trees and compares every tick with a model that uses no tasks.
+import Lib.{Failed, Node, Outcome, Step, Succeeded, Ticker}
+import Std.Clock.{TestClock}
+import Std.Instant.{Instant}
+import Std.State.{State}
+
+# A tree that both sides can run. A guard is true before the tick `until`.
+enum Plan {
+  Act(id: Int, n: Int, ok: Bool)
+  Cond(ok: Bool)
+  Seq(cs: List[Plan])
+  Fall(cs: List[Plan])
+  Par(cs: List[Plan])
+  Grd(until: Int, c: Plan)
+  Tmo(n: Int, c: Plan)
+  Rty(n: Int, c: Plan)
+} derive Show
+
+# ---- the tree under test
+
+type Log(ticks: Int, now: List[Int], past: List[List[Int]])
+
+fn walk(id: Int, n: Int, ok: Bool) -> () fails Failed uses { State[Log], Ticker } {
+  if n == 0 {
+    if ok { () } else { fail Failed(reason: "act") }
+  } else {
+    log <- State[Log]
+    ticker <- Ticker
+    log.update(|l| Log(now: List.append(l.now, [id]), ..l))
+    ticker.next()
+    walk(id, n - 1, ok)
+  }
+}
+
+fn before(until: Int) -> Bool uses { State[Log] } {
+  log <- State[Log]
+  log.get().ticks < until
+}
+
+fn build(plan: Plan) -> Node[Step[{ State[Log], Ticker }]] {
+  plan match {
+    Act(id:, n:, ok:) -> Lib.action("act", || walk(id, n, ok))
+    Cond(ok:)         -> Lib.condition("cond", || ok)
+    Seq(cs:)          -> Lib.sequence("seq", List.map(cs, build))
+    Fall(cs:)         -> Lib.fallback("fall", List.map(cs, build))
+    Par(cs:)          -> Lib.parallel("par", List.map(cs, build))
+    Grd(until:, c:)   -> Lib.guard("grd", || before(until), build(c))
+    Tmo(n:, c:)       -> Lib.timeout("tmo", n, build(c))
+    Rty(n:, c:)       -> Lib.retry("rty", n, build(c))
+  }
+}
+
+# The steps of each tick, and whether the tree succeeded.
+fn observe(plan: Plan) -> (List[List[Int]], Bool) uses { Async } {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  ((outcome, log), _) = State.run(
+    start,
+    || with TestClock {
+      State.run(
+        Log(ticks: 0, now: [], past: []),
+        || Lib.run(build(plan), 10, |_| {
+          log <- State[Log]
+          log.update(|l| Log(ticks: l.ticks + 1, now: [], past: List.append(l.past, [l.now])))
+        }),
+      )
+    },
+  )
+  (log.past, outcome == Succeeded)
+}
+
+# ---- the model
+
+# Steps that must be seen in a tick, and steps of siblings that a failure in the same tick may or
+# may not have halted in time.
+type Out(must: List[Int], may: List[Int])
+
+enum Live {
+  Fresh(c: Plan)
+  Parked(id: Int, n: Int, ok: Bool, at: Int)
+  InSeq(cur: Live, rest: List[Plan])
+  InFall(cur: Live, rest: List[Plan])
+  InPar(cs: List[Live])
+  InGrd(until: Int, cur: Live)
+  InTmo(end: Int, cur: Live)
+  InRty(cur: Live, left: Int, c: Plan)
+  Again(left: Int, c: Plan, at: Int)
+}
+
+enum Res {
+  Done(ok: Bool, out: Out)
+  More(live: Live, out: Out)
+}
+
+fn none() -> Out {
+  Out(must: [], may: [])
+}
+
+fn plus(a: Out, b: Out) -> Out {
+  Out(must: List.append(a.must, b.must), may: List.append(a.may, b.may))
+}
+
+fn also(o: Out, r: Res) -> Res {
+  r match {
+    Done(ok:, out:)   -> Done(ok:, out: plus(o, out))
+    More(live:, out:) -> More(live:, out: plus(o, out))
+  }
+}
+
+fn wrap(r: Res, f: fn(Live) -> Live fails {} uses {}) -> Res {
+  r match {
+    Done(..)          -> r
+    More(live:, out:) -> More(live: f(live), out:)
+  }
+}
+
+fn step(id: Int, n: Int, ok: Bool, t: Int) -> Res {
+  if n == 0 {
+    Done(ok:, out: none())
+  } else {
+    More(live: Parked(id:, n: n - 1, ok:, at: t), out: Out(must: [id], may: []))
+  }
+}
+
+# `acting` is False while the guards are checked: nothing starts then.
+fn start(plan: Plan, t: Int, acting: Bool) -> Res {
+  if acting { begin(plan, t, acting) } else { More(live: Fresh(c: plan), out: none()) }
+}
+
+fn begin(plan: Plan, t: Int, acting: Bool) -> Res {
+  plan match {
+    Act(id:, n:, ok:)     -> step(id, n, ok, t)
+    Cond(ok:)             -> Done(ok:, out: none())
+    Seq(cs: [])           -> Done(ok: True, out: none())
+    Seq(cs: [c, ..rest])  -> in_seq(start(c, t, acting), rest, t, acting)
+    Fall(cs: [])          -> Done(ok: False, out: none())
+    Fall(cs: [c, ..rest]) -> in_fall(start(c, t, acting), rest, t, acting)
+    Par(cs:)              -> in_par(List.map(cs, |c| start(c, t, acting)))
+    Grd(until:, c:) -> if t < until {
+      wrap(start(c, t, acting), |l| InGrd(until:, cur: l))
+    } else {
+      Done(ok: False, out: none())
+    }
+    Tmo(n:, c:) -> if n > 0 {
+      wrap(start(c, t, acting), |l| InTmo(end: t + n, cur: l))
+    } else {
+      o = out_of(start(c, t, acting))
+      Done(ok: False, out: Out(must: [], may: List.append(o.must, o.may)))
+    }
+    Rty(n:, c:)           -> in_rty(start(c, t, acting), n, c, t)
+  }
+}
+
+fn out_of(r: Res) -> Out {
+  r match {
+    Done(out:, ..) -> out
+    More(out:, ..) -> out
+  }
+}
+
+# With no child left the node ends at once.
+fn begin_rest(plan: Plan, rest: List[Plan], t: Int, acting: Bool) -> Res {
+  rest match {
+    [] -> begin(plan, t, acting)
+    _  -> start(plan, t, acting)
+  }
+}
+
+fn in_seq(r: Res, rest: List[Plan], t: Int, acting: Bool) -> Res {
+  r match {
+    Done(ok: True, out:) -> also(out, begin_rest(Seq(cs: rest), rest, t, acting))
+    _                    -> wrap(r, |l| InSeq(cur: l, rest:))
+  }
+}
+
+fn in_fall(r: Res, rest: List[Plan], t: Int, acting: Bool) -> Res {
+  r match {
+    Done(ok: False, out:) -> also(out, begin_rest(Fall(cs: rest), rest, t, acting))
+    _                     -> wrap(r, |l| InFall(cur: l, rest:))
+  }
+}
+
+fn in_rty(r: Res, left: Int, c: Plan, t: Int) -> Res {
+  r match {
+    Done(ok: False, out:) where left > 1 -> More(live: Again(left: left - 1, c:, at: t), out:)
+    _                                    -> wrap(r, |l| InRty(cur: l, left:, c:))
+  }
+}
+
+fn failed(r: Res) -> Bool {
+  r match {
+    Done(ok: False, ..) -> True
+    _                   -> False
+  }
+}
+
+fn in_par(rs: List[Res]) -> Res {
+  failures = List.length(List.filter(rs, failed))
+  all = List.fold(rs, from: none(), f: |acc, r| {
+    o = out_of(r)
+    if failures == 0 || (failures == 1 && failed(r)) {
+      plus(acc, o)
+    } else {
+      plus(acc, Out(must: [], may: List.append(o.must, o.may)))
+    }
+  })
+  lives = List.flat_map(
+    rs,
+    |r| r match {
+      Done(..)        -> []
+      More(live:, ..) -> [live]
+    },
+  )
+  if failures > 0 {
+    Done(ok: False, out: all)
+  } else {
+    lives match {
+      [] -> Done(ok: True, out: all)
+      _  -> More(live: InPar(cs: lives), out: all)
+    }
+  }
+}
+
+fn watch(live: Live, t: Int) -> Res {
+  live match {
+    InSeq(cur:, rest:)     -> in_seq(watch(cur, t), rest, t, False)
+    InFall(cur:, rest:)    -> in_fall(watch(cur, t), rest, t, False)
+    InPar(cs:)             -> in_par(List.map(cs, |c| watch(c, t)))
+    InGrd(until:, cur:) -> if t < until {
+      wrap(watch(cur, t), |l| InGrd(until:, cur: l))
+    } else {
+      Done(ok: False, out: none())
+    }
+    InTmo(end:, cur:) -> if t < end {
+      wrap(watch(cur, t), |l| InTmo(end:, cur: l))
+    } else {
+      Done(ok: False, out: none())
+    }
+    InRty(cur:, left:, c:) -> in_rty(watch(cur, t), left, c, t)
+    _                      -> More(live:, out: none())
+  }
+}
+
+fn act(live: Live, t: Int) -> Res {
+  live match {
+    Fresh(c:)                 -> start(c, t, True)
+    Parked(id:, n:, ok:, at:) -> if at < t { step(id, n, ok, t) } else { More(live:, out: none()) }
+    InSeq(cur:, rest:)        -> in_seq(act(cur, t), rest, t, True)
+    InFall(cur:, rest:)       -> in_fall(act(cur, t), rest, t, True)
+    InPar(cs:)                -> in_par(List.map(cs, |c| act(c, t)))
+    InGrd(until:, cur:)       -> wrap(act(cur, t), |l| InGrd(until:, cur: l))
+    InTmo(end:, cur:)         -> wrap(act(cur, t), |l| InTmo(end:, cur: l))
+    InRty(cur:, left:, c:)    -> in_rty(act(cur, t), left, c, t)
+    Again(left:, c:, at:) -> if at < t {
+      in_rty(start(c, t, True), left, c, t)
+    } else {
+      More(live:, out: none())
+    }
+  }
+}
+
+fn expect(r: Res, t: Int, acc: List[Out]) -> (List[Out], Bool) {
+  r match {
+    Done(ok:, out:) -> (List.append(acc, [out]), ok)
+    More(live:, out:) -> {
+      next = watch(live, t + 1) match {
+        Done(ok:, out: o)     -> Done(ok:, out: o)
+        More(live: l, out: o) -> also(o, act(l, t + 1))
+      }
+      expect(next, t + 1, List.append(acc, [out]))
+    }
+  }
+}
+
+# ---- comparing
+
+fn has(xs: List[Int], x: Int) -> Bool {
+  List.length(List.filter(xs, |y| y == x)) > 0
+}
+
+fn fits(out: Out, seen: List[Int]) -> Bool {
+  missing = List.filter(out.must, |x| !has(seen, x))
+  extra = List.filter(seen, |x| !has(out.must, x) && !has(out.may, x))
+  twice = List.filter(seen, |x| List.length(List.filter(seen, |y| y == x)) > 1)
+  List.length(missing) + List.length(extra) + List.length(twice) == 0
+}
+
+fn check(plan: Plan) -> Option[String] uses { Async } {
+  (outs, ok) = expect(start(plan, 0, True), 0, [])
+  (seen, got) = observe(plan)
+  same = List.length(outs) == List.length(seen)
+    && List.length(List.filter(List.zip(outs, seen), |(o, s)| !fits(o, s))) == 0
+  if same && ok == got {
+    None
+  } else {
+    Some("#{plan}\n  model #{List.map(outs, |o| (o.must, o.may))} #{ok}\n  seen  #{seen} #{got}")
+  }
+}
+
+# ---- random plans
+
+fn rand(seed: Int) -> Int {
+  (seed * 1366 + 150889) % 714025
+}
+
+fn pick(seed: Int, n: Int) -> Int {
+  seed / 97 % n
+}
+
+# The seed after it, the next id, and the plan. Mostly actions of several ticks and guards that
+# break early, so that halts and new branches fall into the same tick.
+fn plan(seed: Int, id: Int, depth: Int) -> (Int, Int, Plan) {
+  s = rand(seed)
+  s2 = rand(s)
+  s3 = rand(s2)
+  kind = if depth == 0 { pick(s, 10) } else { 6 + pick(s, 26) }
+  if kind == 0 {
+    (s2, id, Cond(ok: pick(s2, 3) > 0))
+  } else {
+    if kind < 10 {
+      (s3, id + 1, Act(id:, n: pick(s2, 6), ok: pick(s3, 4) > 0))
+    } else {
+      if kind < 22 {
+        (s4, id2, cs) = plans(s3, id, depth - 1, 1 + pick(s2, 3))
+        (s4, id2, if kind < 13 { Seq(cs:) } else { if kind < 18 { Fall(cs:) } else { Par(cs:) } })
+      } else {
+        (s4, id2, c) = plan(s3, id, depth - 1)
+        (
+          s4,
+          id2,
+          if kind < 28 {
+            Grd(until: 1 + pick(s2, 3), c:)
+          } else {
+            if kind < 30 { Tmo(n: pick(s2, 4), c:) } else { Rty(n: pick(s2, 4), c:) }
+          },
+        )
+      }
+    }
+  }
+}
+
+fn plans(seed: Int, id: Int, depth: Int, n: Int) -> (Int, Int, List[Plan]) {
+  if n == 0 {
+    (seed, id, [])
+  } else {
+    (s, id2, p) = plan(seed, id, depth)
+    (s2, id3, rest) = plans(s, id2, depth, n - 1)
+    (s2, id3, [p, ..rest])
+  }
+}
+
+# The shortest report of a difference among `n` plans.
+fn search(seed: Int, n: Int, found: Int, best: String) -> (Int, String) uses { Async } {
+  if n == 0 {
+    (found, best)
+  } else {
+    (_, _, p) = plan(rand(seed), 0, 2 + n % 3)
+    check(p) match {
+      None -> search(seed + 1, n - 1, found, best)
+      Some(r) -> search(
+        seed + 1,
+        n - 1,
+        found + 1,
+        if found == 0 || String.length(r) < String.length(best) { r } else { best },
+      )
+    }
+  }
+}
+
+@test
+fn random_trees_match_the_model() {
+  (found, best) = search(1, 3000, 0, "")
+  if found > 0 { panic("#{found} differ, the shortest:\n#{best}") } else { () }
+}
+
+fn agree(p: Plan) -> () uses { Async } {
+  check(p) match {
+    None    -> ()
+    Some(r) -> panic(r)
+  }
+}
+
+fn a(id: Int) -> Plan {
+  Act(id:, n: 9, ok: True)
+}
+
+@test
+fn new_branch_beside_a_broken_guard() {
+  agree(Par(cs: [Fall(cs: [Grd(until: 2, c: a(0)), a(1)]), Grd(until: 2, c: a(2))]))
+}
+
+@test
+fn new_branch_under_a_broken_guard() {
+  agree(
+    Fall(
+      cs: [Grd(until: 2, c: Fall(cs: [Grd(until: 2, c: a(0)), a(1)])), Act(id: 2, n: 1, ok: True)],
+    ),
+  )
+}
+
+@test
+fn new_branch_beside_a_deeper_broken_guard() {
+  agree(
+    Par(
+      cs: [
+        Fall(cs: [Grd(until: 2, c: a(0)), a(1)]),
+        Par(cs: [Grd(until: 9, c: Par(cs: [Grd(until: 9, c: Grd(until: 2, c: a(2)))]))]),
+      ],
+    ),
+  )
+}
+
+@test
+fn new_branch_under_an_ended_timeout() {
+  agree(Tmo(n: 2, c: Fall(cs: [Grd(until: 2, c: a(0)), a(1)])))
+}

@@ -1,0 +1,64 @@
+# Finds the mistake in a tree written in XML before the robot moves.
+import Bt.{Node, Step, Ticker}
+import Bt.Check
+import Bt.Check.{Broken, UnknownAction}
+import Bt.Xml
+import Bt.Xml.{Invalid, Leaf, Test}
+import Std.Console.{Console}
+import Std.FileSystem.{FileSystem}
+import Std.Process.{Process}
+
+effect Robot {
+  fn drive() -> ()
+  fn may_move() -> Bool
+}
+
+fn drive(ticks: Int) -> () uses { Robot, Ticker } {
+  if ticks == 0 {
+    ()
+  } else {
+    robot <- Robot
+    ticker <- Ticker
+    robot.drive()
+    ticker.next()
+    drive(ticks - 1)
+  }
+}
+
+fn may_move() -> Bool uses { Robot } {
+  robot <- Robot
+  robot.may_move()
+}
+
+fn leaves() -> List[Leaf[{ Robot, Ticker }]] {
+  [
+    Xml.condition("MayMove", |_| Test(check: may_move)),
+    Xml.action("Drive", |ports| {
+      ticks = Xml.int(ports, "ticks")
+      Step(run: || drive(ticks))
+    }),
+  ]
+}
+
+fn look_at(path: String) {
+  console <- Console
+  fs <- FileSystem
+  console.print_line("# #{path}")
+  {
+    tree = Xml.load(fs.read_text(path), leaves(), 100, [])
+    report = Check.check(tree, [Check.never("Drive", "MayMove", False)], 10000)
+    console.print_line(Bt.render(tree, Bt.unstarted()))
+    console.print_line(Check.describe(report))
+  } escape {
+    Invalid(problems:) -> List.each(problems, |p| console.print_line("line #{p.line}: #{p.reason}"))
+    UnknownAction(name:) -> console.print_line("no action #{name}")
+  }
+}
+
+fn main() {
+  with Process {
+    look_at("looks_once.xml")
+    look_at("keeps_looking.xml")
+    look_at("misspelt.xml")
+  }
+}

@@ -1,0 +1,230 @@
+import Check.{Broken, Completed, Continued, GaveUp, Holds, Moment, Report, Rule, UnknownAction}
+import Lib.{Node}
+import Std.Map.{Map}
+
+fn act(name: String) -> Node[Int] {
+  Lib.Action(name:, step: 0)
+}
+
+fn cond(name: String) -> Node[Int] {
+  Lib.Condition(name:, step: 0)
+}
+
+fn guarded(name: String, child: Node[Int]) -> Node[Int] {
+  Lib.Guard(name:, check: 0, child:)
+}
+
+fn ask(tree: Node[Int], rules: List[Rule]) -> Report {
+  Check.check(tree, rules, 10000) escape {
+    UnknownAction(name:) -> panic("no action #{name}")
+  }
+}
+
+# The mistake of a beginner: the condition is looked at once.
+@test
+fn a_condition_before_an_action_does_not_hold() {
+  tree = Lib.sequence("root", [cond("ok"), act("move")])
+  ask(tree, [Check.never("move", "ok", False)]) match {
+    Broken(trace:, ..) -> {
+      assert List.map(trace, |m| Map.get(m.facts, "ok")) == [Some(True), Some(False)]
+      replay = Check.replay(tree, trace)
+      assert replay.moved == [["0/1"], ["0/1"]]
+    }
+    _ -> panic("not broken")
+  }
+}
+
+@test
+fn a_guard_holds() {
+  ask(guarded("ok", act("move")), [Check.never("move", "ok", False)]) match {
+    Holds(unreached:, unused:, ..) -> {
+      assert unreached == []
+      assert unused == []
+    }
+    _ -> panic("broken")
+  }
+}
+
+@test
+fn a_condition_the_tree_never_looks_at_is_found() {
+  ask(Lib.sequence("root", [act("move")]), [Check.never("move", "stop", True)]) match {
+    Broken(unused:, trace:, ..) -> {
+      assert unused == ["stop"]
+      assert List.length(trace) == 1
+    }
+    _ -> panic("not broken")
+  }
+}
+
+@test
+fn a_condition_has_one_value_in_a_tick() {
+  tree = guarded("ok", Lib.sequence("s", [guarded("ok", act("a")), cond("ok"), act("b")]))
+  ask(tree, [Check.never("a", "ok", False), Check.never("b", "ok", False)]) match {
+    Holds(unreached:, ..) -> assert unreached == []
+    _                     -> panic("broken")
+  }
+}
+
+@test
+fn nodes_no_run_reaches_are_listed() {
+  # The second branch waits for a failure that cannot come.
+  tree = Lib.fallback("root", [guarded("ok", act("a")), Lib.sequence("s", []), act("never")])
+  ask(tree, []) match {
+    Holds(unreached:, ..) -> assert unreached == ["0/2"]
+    _                     -> panic("broken")
+  }
+}
+
+@test
+fn a_misspelt_action_is_an_error() {
+  got = {
+    _ = Check.check(act("move"), [Check.never("mvoe", "ok", False)], 100)
+    "accepted"
+  } escape {
+    UnknownAction(name:) -> name
+  }
+  assert got == "mvoe"
+}
+
+@test
+fn a_small_limit_gives_up() {
+  tree = Lib.timeout("t", 50, act("a"))
+  Check.check(tree, [], 5) match {
+    GaveUp(limit:) -> assert limit == 5
+    _              -> panic("finished")
+  } escape {
+    UnknownAction(..) -> panic("unknown")
+  }
+}
+
+@test
+fn endless_retries_and_long_timeouts_have_finitely_many_states() {
+  tree = Lib.retry(
+    "r",
+    3,
+    Lib.timeout("t", 20, Lib.parallel("p", [act("a"), guarded("ok", act("b"))])),
+  )
+  ask(tree, [Check.never("b", "ok", False)]) match {
+    Holds(..) -> ()
+    _         -> panic("broken")
+  }
+}
+
+# ---- the model against the real tree
+
+fn rand(seed: Int) -> Int {
+  (seed * 1366 + 150889) % 714025
+}
+
+fn pick(seed: Int, n: Int) -> Int {
+  seed / 97 % n
+}
+
+fn random_tree(seed: Int, depth: Int) -> (Int, Node[Int]) {
+  s = rand(seed)
+  s2 = rand(s)
+  kind = if depth == 0 { pick(s, 8) } else { 6 + pick(s, 26) }
+  if kind == 0 {
+    (s2, cond("c#{pick(s2, 3)}"))
+  } else {
+    if kind < 9 {
+      (s2, act("a"))
+    } else {
+      if kind < 22 {
+        (s3, cs) = random_trees(s2, depth - 1, 1 + pick(s2, 3))
+        (
+          s3,
+          if kind < 13 {
+            Lib.sequence("s", cs)
+          } else {
+            if kind < 18 { Lib.fallback("f", cs) } else { Lib.parallel("p", cs) }
+          },
+        )
+      } else {
+        (s3, c) = random_tree(s2, depth - 1)
+        (
+          s3,
+          if kind < 28 {
+            guarded("c#{pick(s2, 3)}", c)
+          } else {
+            if kind < 30 {
+              Lib.timeout("t", pick(s2, 5), c)
+            } else {
+              if kind < 31 {
+                Lib.retry("r", pick(s2, 4), c)
+              } else {
+                if pick(s2, 2) == 0 {
+                  Lib.inverter("i", c)
+                } else {
+                  Lib.force("o", pick(s2, 4) < 2, c)
+                }
+              }
+            }
+          },
+        )
+      }
+    }
+  }
+}
+
+fn random_trees(seed: Int, depth: Int, n: Int) -> (Int, List[Node[Int]]) {
+  if n == 0 {
+    (seed, [])
+  } else {
+    (s, t) = random_tree(seed, depth)
+    (s2, rest) = random_trees(s, depth, n - 1)
+    (s2, [t, ..rest])
+  }
+}
+
+fn all_in(xs: List[String], ys: List[String]) -> Bool {
+  List.all(xs, |x| List.any(ys, |y| y == x))
+}
+
+fn differs(seed: Int) -> Option[String] uses { Async } {
+  (s, tree) = random_tree(rand(seed), 1 + seed % 3)
+  (trace, end) = Check.sample(tree, 8, s)
+  replay = Check.replay(tree, trace)
+  moves = List.map(trace, |m| m.moves)
+  sure = List.map(moves, |ms| List.filter(ms, |m| m.sure) |> List.map(|m| m.path))
+  may = List.map(moves, |ms| List.map(ms, |m| m.path))
+  same = List.length(replay.moved) >= List.length(trace)
+    && List.all(List.zip(sure, replay.moved), |(a, b)| all_in(a, b))
+    && List.all(List.zip(replay.moved, may), |(a, b)| all_in(a, b))
+  last = List.get(replay.snapshots, List.length(trace) - 1) |> Option.or(Lib.unstarted())
+  status = Lib.status(last, "0")
+  ended = end match {
+    None        -> status == Lib.Running
+    Some(True)  -> status == Lib.Success
+    Some(False) -> status == Lib.Failure
+  }
+  if same && ended {
+    None
+  } else {
+    Some(
+      "#{Lib.render(tree, last)}\n  model #{end} #{may}\n  sure  #{sure}\n  real  #{status} #{replay.moved}",
+    )
+  }
+}
+
+fn search(seed: Int, n: Int, found: Int, best: String) -> (Int, String) uses { Async } {
+  if n == 0 {
+    (found, best)
+  } else {
+    differs(seed) match {
+      None -> search(seed + 1, n - 1, found, best)
+      Some(r) -> search(
+        seed + 1,
+        n - 1,
+        found + 1,
+        if found == 0 || String.length(r) < String.length(best) { r } else { best },
+      )
+    }
+  }
+}
+
+@test
+fn random_runs_of_the_model_match_the_real_tree() {
+  (found, best) = search(1, 3000, 0, "")
+  if found > 0 { panic("#{found} differ, the shortest:\n#{best}") } else { () }
+}

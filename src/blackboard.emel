@@ -1,0 +1,118 @@
+## Values that the nodes of a tree share by name. They are kept as text, as in XML; a `Kind` says
+## how to read and write one type.
+import Lib.{Failed}
+import Std.Map.{Map}
+import Std.State.{State}
+
+pub effect Board {
+  fn get(key: String) -> Option[String]
+  fn set(key: String, value: String) -> ()
+  ## Every key and its value.
+  fn all() -> List[(String, String)]
+}
+
+type Values(all: Map[String, String])
+
+handler Memory: Board {
+  fn get(key) {
+    values <- State[Values]
+    Map.get(values.get().all, key)
+  }
+  fn set(key, value) {
+    values <- State[Values]
+    values.update(|v| Values(all: Map.insert(v.all, key, value)))
+  }
+  fn all() {
+    values <- State[Values]
+    Map.to_list(values.get().all)
+  }
+}
+
+## Runs `body` with a board that starts with `initial`, and returns the board at the end too.
+pub fn run[A, E, R](
+  initial: List[(String, String)],
+  body: fn() -> A fails E uses { Board, R },
+) -> (A, List[(String, String)]) fails E uses { R } {
+  start = Values(all: List.fold(initial, from: Map.empty(), f: |m, (k, v)| Map.insert(m, k, v)))
+  (result, end) = State.run(start, || with Memory { body() })
+  (result, Map.to_list(end.all))
+}
+
+pub error BadValue(reason: String) derive Eq, Show
+
+## How values of `A` are kept. `name` tells kinds apart: one key has one kind in a tree.
+pub type Kind[A](name: String, parse: fn(String) -> A fails BadValue, show: fn(A) -> String)
+
+pub fn text() -> Kind[String] {
+  Kind(name: "text", parse: |s| s, show: |s| s)
+}
+
+pub fn int() -> Kind[Int] {
+  Kind(
+    name: "int",
+    parse: |s| Int.parse(s) escape {
+      ParseError(..) -> fail BadValue(reason: "not an integer: #{s}")
+    },
+    show: Int.to_string,
+  )
+}
+
+pub fn float() -> Kind[Float] {
+  Kind(
+    name: "float",
+    parse: |s| Float.parse(s) escape {
+      ParseError(..) -> fail BadValue(reason: "not a number: #{s}")
+    },
+    show: |x| "#{x}",
+  )
+}
+
+pub fn bool() -> Kind[Bool] {
+  Kind(
+    name: "bool",
+    parse: |s| s match {
+      "true"  -> True
+      "1"     -> True
+      "false" -> False
+      "0"     -> False
+      _       -> fail BadValue(reason: "not true or false: #{s}")
+    },
+    show: |b| if b { "true" } else { "false" },
+  )
+}
+
+## A value of a node: written in the tree, or on the board.
+pub enum Slot[A] {
+  Fixed(value: A)
+  At(key: String, kind: Kind[A])
+}
+
+pub fn at[A](key: String, kind: Kind[A]) -> Slot[A] {
+  At(key:, kind:)
+}
+
+## The value. Fails if the key has none yet.
+pub fn read[A](slot: Slot[A]) -> A fails Failed uses { Board } {
+  slot match {
+    Fixed(value:) -> value
+    At(key:, kind:) -> {
+      board <- Board
+      raw = board.get(key) |> Option.or_fail(Failed(reason: "{#{key}} has no value yet"))
+      parse = kind.parse
+      parse(raw) escape {
+        BadValue(reason:) -> fail Failed(reason: "{#{key}} is #{reason}")
+      }
+    }
+  }
+}
+
+pub fn write[A](slot: Slot[A], value: A) -> () fails Failed uses { Board } {
+  slot match {
+    Fixed(..) -> fail Failed(reason: "a value written in the tree cannot change")
+    At(key:, kind:) -> {
+      board <- Board
+      show = kind.show
+      board.set(key, show(value))
+    }
+  }
+}

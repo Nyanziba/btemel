@@ -1,0 +1,82 @@
+import Bt.{Failed, Node, Step, Ticker}
+import Std.Clock.{SystemClock}
+import Std.Console.{Console, SystemConsole}
+import Std.State.{State}
+
+type Battery(level: Int)
+
+fn move(steps: Int) -> () uses { State[Battery], Ticker } {
+  if steps == 0 {
+    ()
+  } else {
+    battery <- State[Battery]
+    ticker <- Ticker
+    battery.update(|b| Battery(level: b.level - 10))
+    ticker.next()
+    move(steps - 1)
+  }
+}
+
+fn wait(ticks: Int) -> () uses { Ticker } {
+  if ticks == 0 {
+    ()
+  } else {
+    ticker <- Ticker
+    ticker.next()
+    wait(ticks - 1)
+  }
+}
+
+fn charged() -> Bool uses { State[Battery] } {
+  battery <- State[Battery]
+  battery.get().level > 20
+}
+
+type Tries(count: Int)
+
+# The plug slips the first time.
+fn charge() -> () fails Failed uses { State[Tries], Ticker } {
+  tries <- State[Tries]
+  tries.update(|t| Tries(count: t.count + 1))
+  wait(1)
+  if tries.get().count == 1 { fail Failed(reason: "the plug slipped") } else { () }
+}
+
+fn patrol() -> Node[Step[{ State[Battery], State[Tries], Ticker }]] {
+  Bt.fallback(
+    "root",
+    [
+      Bt.guard(
+        "battery > 20",
+        charged,
+        Bt.sequence(
+          "patrol",
+          [
+            Bt.action("undock", || wait(1)),
+            Bt.parallel(
+              "look around",
+              [Bt.action("move", || move(5)), Bt.action("scan", || wait(9))],
+            ),
+            Bt.action("dock", || wait(1)),
+          ],
+        ),
+      ),
+      Bt.retry("plug in", 3, Bt.action("charge", charge)),
+    ],
+  )
+}
+
+fn main() {
+  with SystemConsole, SystemClock {
+    console <- Console
+    tree = patrol()
+    console.print_line("before\n#{Bt.render(tree, Bt.unstarted())}")
+    ((outcome, _), _) = State.run(
+      Tries(count: 0),
+      || State.run(Battery(level: 50), || {
+        Bt.run(tree, 20, |s| console.print_line("tick #{s.tick}\n#{Bt.render(tree, s)}"))
+      }),
+    )
+    console.print_line("#{outcome}")
+  }
+}

@@ -1,0 +1,18 @@
+<root BTCPP_format="4" main_tree_to_execute="Main">
+
+  <BehaviorTree ID="Main">
+    <Sequence name="deliver">
+      <FindGoal goal="{goal}"/>
+      <SubTree ID="Go" target="{goal}" left="{left}"/>
+      <Say message="arrived"/>
+    </Sequence>
+  </BehaviorTree>
+
+  <BehaviorTree ID="Go">
+    <ReactiveSequence>
+      <BatteryAbove min="20" level="{@battery}"/>
+      <DriveTo goal="{target}" left="{left}"/>
+    </ReactiveSequence>
+  </BehaviorTree>
+
+</root>

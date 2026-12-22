@@ -1,0 +1,708 @@
+## Looks for a way to break a rule in the shape of a tree, without running its actions. Conditions
+## may change on every tick and actions may go on, succeed or fail; every combination is followed
+## until no new state is left.
+import Lib.{
+  Action,
+  Condition,
+  Failed,
+  Fallback,
+  Force,
+  Guard,
+  Inverter,
+  Node,
+  Parallel,
+  Retry,
+  Sequence,
+  Snapshot,
+  Step,
+  Ticker,
+  Timeout,
+}
+import Std.Clock.{TestClock}
+import Std.Instant.{Instant}
+import Std.Map.{Map}
+import Std.State.{State}
+import Std.Task
+
+## "While `condition` is `value`, `action` does not move."
+pub type Rule(action: String, condition: String, value: Bool) derive Eq, Show
+
+## No action of the tree has this name.
+pub error UnknownAction(name: String) derive Eq, Show
+
+pub enum Did {
+  Continued
+  Completed
+  Errored
+} derive Eq, Show
+
+## An action moved in a tick. It is `sure` unless a sibling failed in the same tick and may have
+## halted it first.
+pub type Move(path: String, name: String, did: Did, sure: Bool) derive Eq, Show
+
+## One tick: the value of every condition, and the actions that moved.
+pub type Moment(facts: Map[String, Bool], moves: List[Move])
+
+pub enum Report {
+  ## No rule can be broken. `unreached` are the nodes that no run reaches, `unused` the conditions
+  ## of the rules that the tree never looks at.
+  Holds(states: Int, unreached: List[String], unused: List[String])
+  Broken(rule: Rule, trace: List[Moment], unused: List[String])
+  ## There are more than `limit` states: nothing is known.
+  GaveUp(limit: Int)
+}
+
+pub fn never(action: String, condition: String, value: Bool) -> Rule {
+  Rule(action:, condition:, value:)
+}
+
+# ---- the tree without its leaves
+
+enum Plan {
+  Act(path: String, name: String)
+  Cond(path: String, name: String)
+  Seq(path: String, cs: List[Plan])
+  Fall(path: String, cs: List[Plan])
+  Par(path: String, cs: List[Plan])
+  Grd(path: String, name: String, c: Plan)
+  Tmo(path: String, n: Int, c: Plan)
+  Rty(path: String, n: Int, c: Plan)
+  Inv(path: String, c: Plan)
+  Frc(path: String, ok: Bool, c: Plan)
+}
+
+fn plan_of[A](node: Node[A], path: String) -> Plan {
+  node match {
+    Action(name:, ..)            -> Act(path:, name:)
+    Condition(name:, ..)         -> Cond(path:, name:)
+    Sequence(children:, ..)      -> Seq(path:, cs: plans_of(children, path))
+    Fallback(children:, ..)      -> Fall(path:, cs: plans_of(children, path))
+    Parallel(children:, ..)      -> Par(path:, cs: plans_of(children, path))
+    Guard(name:, child:, ..)     -> Grd(path:, name:, c: plan_of(child, "#{path}/0"))
+    Timeout(ticks:, child:, ..)  -> Tmo(path:, n: ticks, c: plan_of(child, "#{path}/0"))
+    Retry(attempts:, child:, ..) -> Rty(path:, n: attempts, c: plan_of(child, "#{path}/0"))
+    Inverter(child:, ..)         -> Inv(path:, c: plan_of(child, "#{path}/0"))
+    Force(success:, child:, ..)  -> Frc(path:, ok: success, c: plan_of(child, "#{path}/0"))
+  }
+}
+
+fn plans_of[A](nodes: List[Node[A]], path: String) -> List[Plan] {
+  List.range(0, List.length(nodes))
+    |> List.zip(nodes)
+    |> List.map(|(i, n)| plan_of(n, "#{path}/#{i}"))
+}
+
+# (paths, action names, condition names)
+fn names(p: Plan) -> (List[String], List[String], List[String]) {
+  p match {
+    Act(path:, name:)     -> ([path], [name], [])
+    Cond(path:, name:)    -> ([path], [], [name])
+    Seq(path:, cs:)       -> names_all(path, [], cs)
+    Fall(path:, cs:)      -> names_all(path, [], cs)
+    Par(path:, cs:)       -> names_all(path, [], cs)
+    Grd(path:, name:, c:) -> names_all(path, [name], [c])
+    Tmo(path:, c:, ..)    -> names_all(path, [], [c])
+    Rty(path:, c:, ..)    -> names_all(path, [], [c])
+    Inv(path:, c:)        -> names_all(path, [], [c])
+    Frc(path:, c:, ..)    -> names_all(path, [], [c])
+  }
+}
+
+fn names_all(
+  path: String,
+  conds: List[String],
+  cs: List[Plan],
+) -> (List[String], List[String], List[String]) {
+  List.fold(cs, from: ([path], [], conds), f: |(ps, acts, cds), c| {
+    (ps2, acts2, cds2) = names(c)
+    (List.append(ps, ps2), List.append(acts, acts2), List.append(cds, cds2))
+  })
+}
+
+# ---- one tick
+
+# Where a running node is. It holds no time since the start, so a tree has finitely many states.
+enum Live {
+  Fresh
+  Moving
+  Over
+  At(i: Int, cur: Live)
+  All(cs: List[Live])
+  Under(cur: Live)
+  Left(n: Int, cur: Live)
+  # Waits for the next attempt; `now` if it failed in this tick.
+  Again(n: Int, now: Bool)
+} derive Eq, Ord
+
+type Info(moves: List[Move], reached: List[String])
+
+enum Res {
+  End(ok: Bool, info: Info)
+  Go(live: Live, info: Info)
+}
+
+type Facts(values: Map[String, Bool])
+
+fn nothing() -> Info {
+  Info(moves: [], reached: [])
+}
+
+fn plus(a: Info, b: Info) -> Info {
+  Info(moves: List.append(a.moves, b.moves), reached: List.append(a.reached, b.reached))
+}
+
+fn info_of(r: Res) -> Info {
+  r match {
+    End(info:, ..) -> info
+    Go(info:, ..)  -> info
+  }
+}
+
+fn after(before: Info, r: Res) -> Res {
+  r match {
+    End(ok:, info:)  -> End(ok:, info: plus(before, info))
+    Go(live:, info:) -> Go(live:, info: plus(before, info))
+  }
+}
+
+fn wrap(r: Res, f: fn(Live) -> Live fails {} uses {}) -> Res {
+  r match {
+    End(..)          -> r
+    Go(live:, info:) -> Go(live: f(live), info:)
+  }
+}
+
+fn flip(r: Res) -> Res {
+  r match {
+    End(ok:, info:)  -> End(ok: !ok, info:)
+    Go(live:, info:) -> Go(live: Under(cur: live), info:)
+  }
+}
+
+fn force(r: Res, ok: Bool) -> Res {
+  r match {
+    End(info:, ..)   -> End(ok:, info:)
+    Go(live:, info:) -> Go(live: Under(cur: live), info:)
+  }
+}
+
+fn unsure(info: Info) -> Info {
+  Info(moves: List.map(info.moves, |m| Move(sure: False, ..m)), ..info)
+}
+
+fn holds(facts: Facts, name: String) -> Bool {
+  Map.get(facts.values, name) |> Option.or(False)
+}
+
+fn move(path: String, name: String) -> List[Res] {
+  info = |did| Info(moves: [Move(path:, name:, did:, sure: True)], reached: [])
+  [
+    Go(live: Moving, info: info(Continued)),
+    End(ok: True, info: info(Completed)),
+    End(ok: False, info: info(Errored)),
+  ]
+}
+
+# Starts a node while actions move.
+fn begin(p: Plan, facts: Facts) -> List[Res] {
+  p match {
+    Act(path:, name:)   -> reach(path, move(path, name))
+    Cond(path:, name:)  -> reach(path, [End(ok: holds(facts, name), info: nothing())])
+    Seq(path:, cs:)     -> reach(path, next(cs, 0, True, facts))
+    Fall(path:, cs:)    -> reach(path, next(cs, 0, False, facts))
+    Par(path:, cs:)     -> reach(path, List.map(each_of(List.map(cs, |c| begin(c, facts))), join))
+    Grd(path:, name:, c:) -> reach(
+      path,
+      if holds(facts, name) {
+        List.map(begin(c, facts), |r| wrap(r, |l| Under(cur: l)))
+      } else {
+        [End(ok: False, info: nothing())]
+      },
+    )
+    Tmo(path:, n:, c:) -> reach(
+      path,
+      List.map(
+        begin(c, facts),
+        |r| if n > 0 {
+          wrap(r, |l| Left(n:, cur: l))
+        } else {
+          End(ok: False, info: unsure(info_of(r)))
+        },
+      ),
+    )
+    Rty(path:, n:, c:)  -> reach(path, List.map(begin(c, facts), |r| attempt(r, n, False)))
+    Inv(path:, c:)      -> reach(path, List.map(begin(c, facts), flip))
+    Frc(path:, ok:, c:) -> reach(path, List.map(begin(c, facts), |r| force(r, ok)))
+  }
+}
+
+fn reach(path: String, rs: List[Res]) -> List[Res] {
+  List.map(rs, |r| after(Info(moves: [], reached: [path]), r))
+}
+
+# Starts child `i` of a Sequence (`go_on` True) or a Fallback (`go_on` False).
+fn next(cs: List[Plan], i: Int, go_on: Bool, facts: Facts) -> List[Res] {
+  List.get(cs, i) match {
+    None    -> [End(ok: go_on, info: nothing())]
+    Some(c) -> List.flat_map(begin(c, facts), |r| on(r, cs, i, go_on, facts))
+  }
+}
+
+# Goes on after child `i` gave `r`.
+fn on(r: Res, cs: List[Plan], i: Int, go_on: Bool, facts: Facts) -> List[Res] {
+  r match {
+    End(ok:, info:) where ok == go_on -> List.map(
+      next(cs, i + 1, go_on, facts),
+      |r2| after(info, r2),
+    )
+    _ -> [wrap(r, |l| At(i:, cur: l))]
+  }
+}
+
+fn attempt(r: Res, n: Int, checking: Bool) -> Res {
+  r match {
+    End(ok: False, info:) where n > 1 -> Go(live: Again(n: n - 1, now: checking), info:)
+    _                                 -> wrap(r, |l| Left(n:, cur: l))
+  }
+}
+
+fn failed(r: Res) -> Bool {
+  r match {
+    End(ok: False, ..) -> True
+    _                  -> False
+  }
+}
+
+# The children of a Parallel in one tick.
+fn join(rs: List[Res]) -> Res {
+  failures = List.length(List.filter(rs, failed))
+  info = List.fold(rs, from: nothing(), f: |acc, r| {
+    plus(
+      acc,
+      if failures == 0 || (failures == 1 && failed(r)) { info_of(r) } else { unsure(info_of(r)) },
+    )
+  })
+  lives = List.map(
+    rs,
+    |r| r match {
+      End(..)       -> Over
+      Go(live:, ..) -> live
+    },
+  )
+  if failures > 0 {
+    End(ok: False, info:)
+  } else {
+    if List.length(List.filter(lives, |l| l != Over)) == 0 {
+      End(ok: True, info:)
+    } else {
+      Go(live: All(cs: lives), info:)
+    }
+  }
+}
+
+# Every way to take one from each list.
+fn each_of(xss: List[List[Res]]) -> List[List[Res]] {
+  xss match {
+    [] -> [[]]
+    [xs, ..rest] -> {
+      tails = each_of(rest)
+      List.flat_map(xs, |x| List.map(tails, |t| [x, ..t]))
+    }
+  }
+}
+
+fn stay(live: Live) -> Res {
+  Go(live:, info: nothing())
+}
+
+fn pairs(cs: List[Plan], lives: List[Live]) -> List[(Plan, Live)] {
+  List.zip(cs, lives)
+}
+
+# The first half of a tick: guards and timeouts halt, nothing starts.
+fn watch(p: Plan, live: Live, facts: Facts) -> Res {
+  (p, live) match {
+    (Seq(cs:, ..), At(i:, cur:))  -> watch_at(cs, i, cur, True, facts)
+    (Fall(cs:, ..), At(i:, cur:)) -> watch_at(cs, i, cur, False, facts)
+    (Par(cs:, ..), All(cs: lives)) -> join(
+      List.map(
+        pairs(cs, lives),
+        |(c, l)| if l == Over { End(ok: True, info: nothing()) } else { watch(c, l, facts) },
+      ),
+    )
+    (Grd(name:, c:, ..), Under(cur:)) -> if holds(facts, name) {
+      wrap(watch(c, cur, facts), |l| Under(cur: l))
+    } else {
+      End(ok: False, info: nothing())
+    }
+    (Tmo(c:, ..), Left(n:, cur:)) -> if n > 1 {
+      wrap(watch(c, cur, facts), |l| Left(n: n - 1, cur: l))
+    } else {
+      End(ok: False, info: nothing())
+    }
+    (Rty(c:, ..), Left(n:, cur:)) -> attempt(watch(c, cur, facts), n, True)
+    (Inv(c:, ..), Under(cur:))    -> flip(watch(c, cur, facts))
+    (Frc(ok:, c:, ..), Under(cur:)) -> force(watch(c, cur, facts), ok)
+    _                             -> stay(live)
+  }
+}
+
+fn watch_at(cs: List[Plan], i: Int, cur: Live, go_on: Bool, facts: Facts) -> Res {
+  List.get(cs, i) match {
+    None -> stay(At(i:, cur:))
+    Some(c) -> watch(c, cur, facts) match {
+      End(ok:, info:) where ok == go_on -> if i + 1 < List.length(cs) {
+        Go(live: At(i: i + 1, cur: Fresh), info:)
+      } else {
+        End(ok:, info:)
+      }
+      r -> wrap(r, |l| At(i:, cur: l))
+    }
+  }
+}
+
+# The second half: actions move and new branches start.
+fn act(p: Plan, live: Live, facts: Facts) -> List[Res] {
+  (p, live) match {
+    (_, Fresh)                    -> begin(p, facts)
+    (Act(path:, name:), _)        -> move(path, name)
+    (Seq(cs:, ..), At(i:, cur:))  -> act_at(cs, i, cur, True, facts)
+    (Fall(cs:, ..), At(i:, cur:)) -> act_at(cs, i, cur, False, facts)
+    (Par(cs:, ..), All(cs: lives)) -> List.map(
+      each_of(
+        List.map(
+          pairs(cs, lives),
+          |(c, l)| if l == Over { [End(ok: True, info: nothing())] } else { act(c, l, facts) },
+        ),
+      ),
+      join,
+    )
+    (Grd(c:, ..), Under(cur:))    -> List.map(act(c, cur, facts), |r| wrap(r, |l| Under(cur: l)))
+    (Tmo(c:, ..), Left(n:, cur:)) -> List.map(act(c, cur, facts), |r| wrap(r, |l| Left(n:, cur: l)))
+    (Rty(c:, ..), Left(n:, cur:)) -> List.map(act(c, cur, facts), |r| attempt(r, n, False))
+    (Inv(c:, ..), Under(cur:))    -> List.map(act(c, cur, facts), flip)
+    (Frc(ok:, c:, ..), Under(cur:)) -> List.map(act(c, cur, facts), |r| force(r, ok))
+    (Rty(..), Again(n:, now: True)) -> [stay(Again(n:, now: False))]
+    (Rty(c:, ..), Again(n:, ..))  -> List.map(begin(c, facts), |r| attempt(r, n, False))
+    _                             -> [stay(live)]
+  }
+}
+
+fn act_at(cs: List[Plan], i: Int, cur: Live, go_on: Bool, facts: Facts) -> List[Res] {
+  List.get(cs, i) match {
+    None    -> [stay(At(i:, cur:))]
+    Some(c) -> List.flat_map(act(c, cur, facts), |r| on(r, cs, i, go_on, facts))
+  }
+}
+
+# Every way one tick can go.
+fn tick(p: Plan, live: Live, facts: Facts) -> List[Res] {
+  watch(p, live, facts) match {
+    End(ok:, info:)    -> [End(ok:, info:)]
+    Go(live: l, info:) -> List.map(act(p, l, facts), |r| after(info, r))
+  }
+}
+
+# ---- every state
+
+type Way(live: Live, back: List[Moment])
+
+type Found(rule: Rule, trace: List[Moment], sure: Bool)
+
+type Search(
+  seen: Map[Live, Bool],
+  reached: Map[String, Bool],
+  next: List[Way],
+  found: Option[Found],
+)
+
+## Checks `rules` on every way `tree` can run. The actions and conditions are not run: a condition
+## is known by its name, and has one value in a tick wherever it is used. `limit` is the most states
+## to look at. A `Broken` has a trace with the fewest ticks.
+pub fn check[A](tree: Node[A], rules: List[Rule], limit: Int) -> Report fails UnknownAction {
+  p = plan_of(tree, "0")
+  (paths, actions, conditions) = names(p)
+  List.each(rules, |r| if has(actions, r.action) { () } else { fail UnknownAction(name: r.action) })
+  unused = unique(List.map(rules, |r| r.condition)) |> List.filter(|c| !has(conditions, c))
+  worlds = values_of(unique(List.append(conditions, List.map(rules, |r| r.condition))))
+  start = Search(
+    seen: Map.empty(),
+    reached: Map.empty(),
+    next: [Way(live: Fresh, back: [])],
+    found: None,
+  )
+  levels(p, rules, worlds, limit, paths, unused, start)
+}
+
+fn levels(
+  p: Plan,
+  rules: List[Rule],
+  worlds: List[Facts],
+  limit: Int,
+  paths: List[String],
+  unused: List[String],
+  s: Search,
+) -> Report {
+  s.found match {
+    Some(f) -> Broken(rule: f.rule, trace: List.reverse(f.trace), unused:)
+    None -> if Map.size(s.seen) > limit {
+      GaveUp(limit:)
+    } else {
+      s.next match {
+        [] -> Holds(
+          states: Map.size(s.seen),
+          unreached: List.filter(paths, |path| Map.get(s.reached, path) == None),
+          unused:,
+        )
+        ways -> levels(
+          p,
+          rules,
+          worlds,
+          limit,
+          paths,
+          unused,
+          List.fold(ways, from: Search(next: [], ..s), f: |acc, way| {
+            List.fold(worlds, from: acc, f: |acc2, facts| {
+              List.fold(
+                tick(p, way.live, facts),
+                from: acc2,
+                f: |acc3, r| visit(acc3, way, facts, rules, r),
+              )
+            })
+          }),
+        )
+      }
+    }
+  }
+}
+
+fn visit(s: Search, way: Way, facts: Facts, rules: List[Rule], r: Res) -> Search {
+  info = info_of(r)
+  reached = List.fold(info.reached, from: s.reached, f: |m, path| Map.insert(m, path, True))
+  trace = [Moment(facts: facts.values, moves: info.moves), ..way.back]
+  s2 = Search(
+    reached:,
+    found: better(
+      s.found,
+      List.fold(rules, from: None, f: |f, rule| better(f, broken(rule, facts, info, trace))),
+    ),
+    ..s,
+  )
+  r match {
+    End(..) -> s2
+    Go(live:, ..) -> if Map.get(s2.seen, live) == None {
+      Search(
+        seen: Map.insert(s2.seen, live, True),
+        next: [Way(live:, back: trace), ..s2.next],
+        ..s2,
+      )
+    } else {
+      s2
+    }
+  }
+}
+
+fn broken(rule: Rule, facts: Facts, info: Info, trace: List[Moment]) -> Option[Found] {
+  if holds(facts, rule.condition) != rule.value {
+    None
+  } else {
+    moved = List.filter(info.moves, |m| m.name == rule.action)
+    moved match {
+      [] -> None
+      _  -> Some(Found(rule:, trace:, sure: List.length(List.filter(moved, |m| m.sure)) > 0))
+    }
+  }
+}
+
+fn better(a: Option[Found], b: Option[Found]) -> Option[Found] {
+  (a, b) match {
+    (None, _)                                  -> b
+    (Some(x), Some(y)) where !x.sure && y.sure -> b
+    _                                          -> a
+  }
+}
+
+fn has(xs: List[String], x: String) -> Bool {
+  List.any(xs, |y| y == x)
+}
+
+fn unique(xs: List[String]) -> List[String] {
+  List.fold(xs, from: Map.empty(), f: |m, x| Map.insert(m, x, True)) |> Map.keys
+}
+
+# Every value of every condition.
+fn values_of(conditions: List[String]) -> List[Facts] {
+  conditions match {
+    [] -> [Facts(values: Map.empty())]
+    [c, ..rest] -> List.flat_map(
+      values_of(rest),
+      |f| [
+        Facts(values: Map.insert(f.values, c, True)),
+        Facts(values: Map.insert(f.values, c, False)),
+      ],
+    )
+  }
+}
+
+## The report as text. A trace has one line per tick.
+pub fn describe(report: Report) -> String {
+  report match {
+    Holds(states:, unreached:, unused:) -> String.join(
+      [
+        "holds (looked at every state: #{states})",
+        ..List.append(
+          List.map(unreached, |path| "never reached: #{path}"),
+          List.map(unused, unused_line),
+        ),
+      ],
+      "\n",
+    )
+    GaveUp(limit:) -> "gave up after #{limit} states"
+    Broken(rule:, trace:, unused:) -> {
+      lines = List.range(0, List.length(trace))
+        |> List.zip(trace)
+        |> List.map(|(i, m)| {
+          facts = Map.to_list(m.facts) |> List.map(|(k, v)| "#{k} = #{v}")
+          moves = List.map(m.moves, |x| "#{x.name} #{word(x)}")
+          "  tick #{i}: #{String.join(facts, ", ")} | #{String.join(moves, ", ")}"
+        })
+      String.join(
+        [
+          "broken: #{rule.action} moves while #{rule.condition} is #{rule.value}",
+          ..List.append(lines, List.map(unused, unused_line)),
+        ],
+        "\n",
+      )
+    }
+  }
+}
+
+fn unused_line(condition: String) -> String {
+  "the tree never looks at: #{condition}"
+}
+
+fn word(m: Move) -> String {
+  did = m.did match {
+    Continued -> "goes on"
+    Completed -> "succeeds"
+    Errored   -> "fails"
+  }
+  if m.sure { did } else { "#{did} (or is halted first)" }
+}
+
+# ---- one run
+
+## One way `tree` can run for at most `ticks` ticks, picked by `seed`, and how it ended if it did.
+pub fn sample[A](tree: Node[A], ticks: Int, seed: Int) -> (List[Moment], Option[Bool]) {
+  p = plan_of(tree, "0")
+  (_, _, conditions) = names(p)
+  worlds = values_of(unique(conditions))
+  loop again(live: Fresh, left: ticks, s: seed, past: []) {
+    if left == 0 {
+      (List.reverse(past), None)
+    } else {
+      s1 = random(s)
+      s2 = random(s1)
+      facts = List.get(worlds, s1 / 97 % List.length(worlds))
+        |> Option.or(Facts(values: Map.empty()))
+      ways = tick(p, live, facts)
+      List.get(ways, s2 / 97 % List.length(ways)) match {
+        None -> (List.reverse(past), None)
+        Some(r) -> {
+          past2 = [Moment(facts: facts.values, moves: info_of(r).moves), ..past]
+          r match {
+            End(ok:, ..)    -> (List.reverse(past2), Some(ok))
+            Go(live: l, ..) -> again(l, left - 1, s2, past2)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn random(seed: Int) -> Int {
+  (seed * 1366 + 150889) % 714025
+}
+
+# ---- replaying a trace
+
+## What the real tree did when its leaves followed a trace.
+pub type Replay(snapshots: List[Snapshot], moved: List[List[String]])
+
+type Script(
+  rest: List[Moment],
+  moved: List[String],
+  past: List[List[String]],
+  snapshots: List[Snapshot],
+)
+
+## Runs `tree` with `Bt.run` on a virtual clock, with leaves that do what `trace` says.
+pub fn replay[A](tree: Node[A], trace: List[Moment]) -> Replay uses { Async } {
+  zero = Instant.from_unix_milliseconds(Int64.from_int(0))
+  ((_, script), _) = State.run(
+    zero,
+    || with TestClock {
+      State.run(Script(rest: trace, moved: [], past: [], snapshots: []), || {
+        Task.timeout(
+          10 * List.length(trace) + 5,
+          || Lib.run(follow(tree, "0"), 10, |s| {
+            script <- State[Script]
+            script.update(
+              |x| Script(
+                rest: List.drop(x.rest, 1),
+                moved: [],
+                past: List.append(x.past, [x.moved]),
+                snapshots: List.append(x.snapshots, [s]),
+              ),
+            )
+          }),
+        )
+      })
+    },
+  )
+  Replay(snapshots: script.snapshots, moved: script.past)
+}
+
+fn follow[A](node: Node[A], path: String) -> Node[Step[{ State[Script], Ticker }]] {
+  all = |cs| List.range(0, List.length(cs))
+    |> List.zip(cs)
+    |> List.map(|(i, c)| follow(c, "#{path}/#{i}"))
+  node match {
+    Action(name:, ..)               -> Lib.action(name, || follow_moves(path))
+    Condition(name:, ..)            -> Lib.condition(name, || fact(name))
+    Sequence(name:, children:)      -> Lib.sequence(name, all(children))
+    Fallback(name:, children:)      -> Lib.fallback(name, all(children))
+    Parallel(name:, children:)      -> Lib.parallel(name, all(children))
+    Guard(name:, child:, ..)        -> Lib.guard(name, || fact(name), follow(child, "#{path}/0"))
+    Timeout(name:, ticks:, child:)  -> Lib.timeout(name, ticks, follow(child, "#{path}/0"))
+    Retry(name:, attempts:, child:) -> Lib.retry(name, attempts, follow(child, "#{path}/0"))
+    Inverter(name:, child:)         -> Lib.inverter(name, follow(child, "#{path}/0"))
+    Force(name:, success:, child:)  -> Lib.force(name, success, follow(child, "#{path}/0"))
+  }
+}
+
+fn fact(name: String) -> Bool uses { State[Script] } {
+  script <- State[Script]
+  script.get().rest match {
+    []      -> False
+    [m, ..] -> Map.get(m.facts, name) |> Option.or(False)
+  }
+}
+
+fn follow_moves(path: String) -> () fails Failed uses { State[Script], Ticker } {
+  script <- State[Script]
+  ticker <- Ticker
+  moves = script.get().rest match {
+    []      -> []
+    [m, ..] -> List.filter(m.moves, |x| x.path == path)
+  }
+  script.update(|x| Script(moved: List.append(x.moved, [path]), ..x))
+  moves match {
+    [Move(did: Completed, ..), ..]      -> ()
+    [Move(did: Errored, name:, ..), ..] -> fail Failed(reason: "#{name} failed")
+    _ -> {
+      ticker.next()
+      follow_moves(path)
+    }
+  }
+}

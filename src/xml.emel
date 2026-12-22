@@ -1,0 +1,987 @@
+## Reads trees in the XML format of BehaviorTree.CPP 4 (`BTCPP_format="4"`). What this library has no
+## node for is a problem, with its line, before anything runs.
+import Blackboard.{At, BadValue, Board, Fixed, Kind, Slot}
+import Lib.{Failed, Node, Step}
+import Std.Map.{Map}
+import Std.State.{State}
+
+pub type Problem(line: Int, reason: String) derive Eq, Show
+
+## The text is not a tree that can run. All problems are listed, except after a syntax error.
+pub error Invalid(problems: List[Problem]) derive Eq, Show
+
+## A port is missing or has a value of another type.
+pub error BadPort(reason: String) derive Eq, Show
+
+## Takes note of the ports that a leaf asks for. Only `load` provides it.
+pub effect Wiring {
+  fn asked(port: String) -> ()
+  fn wired(key: String, kind: String, writes: Bool) -> ()
+}
+
+## The attributes of a leaf, without `ID` and `name`.
+pub type Ports(values: Map[String, String], scope: Scope)
+
+## What a condition runs. It is false if it fails.
+pub type Test[R](check: fn() -> Bool fails Failed uses { R })
+
+## A leaf that the XML can name.
+pub enum Leaf[R] {
+  Does(id: String, make: fn(Ports) -> Step[R] fails BadPort uses { Wiring })
+  Asks(id: String, make: fn(Ports) -> Test[R] fails BadPort uses { Wiring })
+}
+
+## `make` asks for the ports when the XML is loaded, so a bad port is found before the tree runs. An
+## attribute that it does not ask for is a problem.
+pub fn action[R](id: String, make: fn(Ports) -> Step[R] fails BadPort uses { Wiring }) -> Leaf[R] {
+  Does(id:, make:)
+}
+
+pub fn condition[R](
+  id: String,
+  make: fn(Ports) -> Test[R] fails BadPort uses { Wiring },
+) -> Leaf[R] {
+  Asks(id:, make:)
+}
+
+fn raw(ports: Ports, name: String) -> String fails BadPort uses { Wiring } {
+  wiring <- Wiring
+  wiring.asked(name)
+  Map.get(ports.values, name) |> Option.or_fail(BadPort(reason: "port #{name} is missing"))
+}
+
+## A port to read when the node runs: a value, or a key of the board as `{key}`.
+pub fn input[A](ports: Ports, name: String, kind: Kind[A]) -> Slot[A]
+  fails BadPort
+  uses { Wiring } {
+  resolve(ports.scope, name, raw(ports, name)) match {
+    Const(value:) -> {
+      parse = kind.parse
+      Fixed(
+        value: parse(value) escape {
+          BadValue(reason:) -> fail BadPort(reason: "port #{name} is #{reason}")
+        },
+      )
+    }
+    Key(key:) -> {
+      wiring <- Wiring
+      wiring.wired(key, kind.name, False)
+      At(key:, kind:)
+    }
+  }
+}
+
+## A port to write to: a key of the board as `{key}`.
+pub fn output[A](ports: Ports, name: String, kind: Kind[A]) -> Slot[A]
+  fails BadPort
+  uses { Wiring } {
+  resolve(ports.scope, name, raw(ports, name)) match {
+    Const(value:) -> fail BadPort(reason: "port #{name} is written to, but is the value #{value}")
+    Key(key:) -> {
+      wiring <- Wiring
+      wiring.wired(key, kind.name, True)
+      At(key:, kind:)
+    }
+  }
+}
+
+## A port whose value is written in the tree.
+pub fn value[A](ports: Ports, name: String, kind: Kind[A]) -> A fails BadPort uses { Wiring } {
+  input(ports, name, kind) match {
+    Fixed(value:) -> value
+    At(..) -> fail BadPort(reason: "port #{name} must be a value, not a key of the blackboard")
+  }
+}
+
+pub fn text(ports: Ports, name: String) -> String fails BadPort uses { Wiring } {
+  value(ports, name, Blackboard.text())
+}
+
+pub fn int(ports: Ports, name: String) -> Int fails BadPort uses { Wiring } {
+  value(ports, name, Blackboard.int())
+}
+
+pub fn float(ports: Ports, name: String) -> Float fails BadPort uses { Wiring } {
+  value(ports, name, Blackboard.float())
+}
+
+# ---- keys
+
+# What the text of a port means.
+enum Ref {
+  Const(value: String)
+  Key(key: String)
+}
+
+# The keys of one tree. Those of the main tree keep their names. A SubTree has its own: `links` are
+# the ones its element connects, and with `auto` the others are those of the tree around it.
+enum Scope {
+  Main
+  Inner(prefix: String, links: List[(String, Ref)], auto: Bool, outer: Scope)
+}
+
+fn find(scope: Scope, key: String) -> Ref {
+  if String.starts_with(key, "@") {
+    Key(key: tail(key))
+  } else {
+    scope match {
+      Main -> Key(key:)
+      Inner(prefix:, links:, auto:, outer:) -> List.filter(links, |(k, _)| k == key) match {
+        [(_, ref), ..] -> ref
+        [] -> if auto && !String.starts_with(key, "_") {
+          find(outer, key)
+        } else {
+          Key(key: "#{prefix}#{key}")
+        }
+      }
+    }
+  }
+}
+
+fn tail(s: String) -> String {
+  String.concat(List.drop(String.chars(s), 1))
+}
+
+fn resolve(scope: Scope, port: String, raw: String) -> Ref {
+  if raw == "{=}" {
+    find(scope, port)
+  } else {
+    if String.starts_with(raw, "{") && String.ends_with(raw, "}") && String.length(raw) > 2 {
+      inside = String.chars(raw) |> List.drop(1) |> List.reverse |> List.drop(1) |> List.reverse
+      find(scope, String.trim(String.concat(inside)))
+    } else {
+      Const(value: raw)
+    }
+  }
+}
+
+# ---- XML
+
+type Elem(tag: String, attrs: List[(String, String)], children: List[Elem], line: Int)
+
+type Cursor(rest: List[Int], line: Int)
+
+error Syntax(line: Int, reason: String)
+
+fn eat(c: Cursor, s: String) -> Option[Cursor] {
+  loop again(at: c, want: String.code_points(s)) {
+    (want, at.rest) match {
+      ([], _)                             -> Some(at)
+      ([w, ..more], [x, ..]) where w == x -> again(step(at), more)
+      _                                   -> None
+    }
+  }
+}
+
+fn step(c: Cursor) -> Cursor {
+  c.rest match {
+    [10, ..rest] -> Cursor(rest:, line: c.line + 1)
+    [_, ..rest]  -> Cursor(rest:, line: c.line)
+    []           -> c
+  }
+}
+
+fn expect(c: Cursor, s: String) -> Cursor fails Syntax {
+  eat(c, s) |> Option.or_fail(Syntax(line: c.line, reason: "expected #{s}"))
+}
+
+fn string(points: List[Int]) -> String {
+  String.concat(List.map(points, |p| String.from_code_point(p) |> Option.or("")))
+}
+
+# The text before `end`, and the place after it.
+fn until(c: Cursor, end: String) -> (String, Cursor) fails Syntax {
+  loop again(at: c, seen: []) {
+    eat(at, end) match {
+      Some(after) -> (string(List.reverse(seen)), after)
+      None -> at.rest match {
+        []      -> fail Syntax(line: c.line, reason: "no #{end} after this")
+        [x, ..] -> again(step(at), [x, ..seen])
+      }
+    }
+  }
+}
+
+fn is_space(x: Int) -> Bool {
+  x == 32 || x == 9 || x == 10 || x == 13
+}
+
+fn spaces(c: Cursor) -> Cursor {
+  c.rest match {
+    [x, ..] where is_space(x) -> spaces(step(c))
+    _                         -> c
+  }
+}
+
+# Skips white space, comments and `<? ?>`.
+fn misc(c: Cursor) -> Cursor fails Syntax {
+  at = spaces(c)
+  eat(at, "<!--") match {
+    Some(inside) -> {
+      (_, after) = until(inside, "-->")
+      misc(after)
+    }
+    None -> eat(at, "<?") match {
+      Some(inside) -> {
+        (_, after) = until(inside, "?>")
+        misc(after)
+      }
+      None -> at
+    }
+  }
+}
+
+fn name(c: Cursor) -> (String, Cursor) fails Syntax {
+  # Ends at white space, `/`, `>`, `=`, `<` or a quote.
+  loop again(at: c, seen: []) {
+    at.rest match {
+      [x, ..] where !is_space(x)
+        && x != 47
+        && x != 62
+        && x != 61
+        && x != 60
+        && x != 34
+        && x != 39 -> again(step(at), [x, ..seen])
+      _ -> seen match {
+        [] -> fail Syntax(line: c.line, reason: "expected a name")
+        _  -> (string(List.reverse(seen)), at)
+      }
+    }
+  }
+}
+
+fn attributes(c: Cursor, seen: List[(String, String)]) -> (List[(String, String)], Cursor)
+  fails Syntax {
+  at = spaces(c)
+  at.rest match {
+    [x, ..] where x != 47 && x != 62 -> {
+      (key, after) = name(at)
+      value_at = spaces(expect(spaces(after), "="))
+      quote = value_at.rest match {
+        [34, ..] -> "\""
+        [39, ..] -> "'"
+        _        -> fail Syntax(line: value_at.line, reason: "expected a quoted value for #{key}")
+      }
+      (raw, rest) = until(expect(value_at, quote), quote)
+      if List.any(seen, |(k, _)| k == key) {
+        fail Syntax(line: at.line, reason: "#{key} is given twice")
+      } else {
+        ()
+      }
+      attributes(rest, List.append(seen, [(key, unescape(raw, at.line))]))
+    }
+    _ -> (seen, at)
+  }
+}
+
+fn unescape(raw: String, line: Int) -> String fails Syntax {
+  String.split(raw, "&") match {
+    [first, ..rest] -> String.concat(
+      [
+        first,
+        ..List.map(rest, |part| {
+          String.split(part, ";") match {
+            [_]              -> fail Syntax(line:, reason: "a lone &")
+            [entity, ..tail] -> "#{character(entity, line)}#{String.join(tail, ";")}"
+            []               -> ""
+          }
+        }),
+      ],
+    )
+    [] -> ""
+  }
+}
+
+fn character(entity: String, line: Int) -> String fails Syntax {
+  entity match {
+    "lt"   -> "<"
+    "gt"   -> ">"
+    "amp"  -> "&"
+    "quot" -> "\""
+    "apos" -> "'"
+    _      -> fail Syntax(line:, reason: "unknown entity &#{entity};")
+  }
+}
+
+fn element(c: Cursor) -> (Elem, Cursor) fails Syntax {
+  (tag, after) = name(expect(c, "<"))
+  (attrs, at) = attributes(after, [])
+  eat(at, "/>") match {
+    Some(end) -> (Elem(tag:, attrs:, children: [], line: c.line), end)
+    None -> {
+      (children, end) = elements(expect(at, ">"), tag, [])
+      (Elem(tag:, attrs:, children:, line: c.line), end)
+    }
+  }
+}
+
+fn elements(c: Cursor, tag: String, seen: List[Elem]) -> (List[Elem], Cursor) fails Syntax {
+  at = misc(c)
+  eat(at, "</") match {
+    Some(inside) -> {
+      (closed, after) = name(inside)
+      if closed != tag {
+        fail Syntax(line: at.line, reason: "</#{closed}> closes <#{tag}>")
+      } else {
+        ()
+      }
+      (List.reverse(seen), expect(spaces(after), ">"))
+    }
+    None -> {
+      at.rest match {
+        []       -> fail Syntax(line: at.line, reason: "<#{tag}> is not closed")
+        [60, ..] -> ()
+        _        -> fail Syntax(line: at.line, reason: "text is not allowed in <#{tag}>")
+      }
+      (child, after) = element(at)
+      elements(after, tag, [child, ..seen])
+    }
+  }
+}
+
+fn document(source: String) -> Elem fails Syntax {
+  start = Cursor(rest: String.code_points(source), line: 1)
+  (root, after) = element(misc(eat(start, "\u{FEFF}") |> Option.or(start)))
+  misc(after).rest match {
+    [] -> root
+    _  -> fail Syntax(line: after.line, reason: "something follows </#{root.tag}>")
+  }
+}
+
+# ---- from XML to a tree
+
+# What is found while a tree is built: a problem, or the use of a key.
+enum Note {
+  Bad(problem: Problem)
+  Wire(line: Int, key: String, kind: String, writes: Bool)
+  # A condition: its name, and what it looks at.
+  Named(line: Int, name: String, what: String)
+}
+
+# Where a node is built. `open` are the trees it is inside of.
+type Place[R](
+  trees: List[(String, Elem)],
+  leaves: List[Leaf[R]],
+  period: Int,
+  open: List[String],
+  scope: Scope,
+  path: String,
+)
+
+fn attr(e: Elem, key: String) -> Option[String] {
+  List.filter(e.attrs, |(k, _)| k == key) match {
+    [(_, v), ..] -> Some(v)
+    []           -> None
+  }
+}
+
+fn bad(e: Elem, reason: String) -> List[Note] {
+  [Bad(problem: Problem(line: e.line, reason:))]
+}
+
+## Reads `source`. `leaves` are the actions and conditions it may name, as `<Move steps="5"/>` or
+## `<Action ID="Move" steps="5"/>`. `period` is the one given to `run`; `msec` of a Timeout is
+## rounded up to ticks of it. `given` are the keys that the program sets before the tree runs: a
+## key that is read must be one of them or be written by the tree.
+pub fn load[R](
+  source: String,
+  leaves: List[Leaf[R]],
+  period: Int,
+  given: List[String],
+) -> Node[Step[{ Board, R }]] fails Invalid {
+  load_main(source, None, leaves, period, given)
+}
+
+## `load` for the tree `id`, whatever `main_tree_to_execute` says.
+pub fn load_tree[R](
+  source: String,
+  id: String,
+  leaves: List[Leaf[R]],
+  period: Int,
+  given: List[String],
+) -> Node[Step[{ Board, R }]] fails Invalid {
+  load_main(source, Some(id), leaves, period, given)
+}
+
+fn invalid(e: Elem, reason: String) -> Never fails Invalid {
+  fail Invalid(problems: [Problem(line: e.line, reason:)])
+}
+
+fn load_main[R](
+  source: String,
+  main: Option[String],
+  leaves: List[Leaf[R]],
+  period: Int,
+  given: List[String],
+) -> Node[Step[{ Board, R }]] fails Invalid {
+  root = document(source) escape {
+    Syntax(line:, reason:) -> fail Invalid(problems: [Problem(line:, reason:)])
+  }
+  top = if root.tag != "root" {
+    bad(root, "the first element is not <root>")
+  } else {
+    List.append(
+      if attr(root, "BTCPP_format") == Some("4") { [] } else { bad(root, "BTCPP_format is not 4") },
+      List.flat_map(
+        root.children,
+        |c| if c.tag == "BehaviorTree" || c.tag == "TreeNodesModel" {
+          []
+        } else {
+          bad(c, "<#{c.tag}> is not supported here")
+        },
+      ),
+    )
+  }
+  if List.length(top) > 0 { fail Invalid(problems: problems_of(top)) } else { () }
+  trees = List.filter(root.children, |c| c.tag == "BehaviorTree")
+    |> List.map(|c| (attr(c, "ID") |> Option.or(""), c))
+  wanted = main match {
+    None -> attr(root, "main_tree_to_execute")
+    _    -> main
+  }
+  first = (wanted, trees) match {
+    (Some(id), _) -> List.filter(trees, |(k, _)| k == id) match {
+      [(_, t), ..] -> t
+      []           -> invalid(root, "there is no tree #{id}")
+    }
+    (None, [(_, t)]) -> t
+    (None, []) -> invalid(root, "there is no <BehaviorTree>")
+    (None, _) -> invalid(
+      root,
+      "main_tree_to_execute or load_tree is needed with more than one tree",
+    )
+  }
+  place = Place(
+    trees:,
+    leaves:,
+    period:,
+    open: [attr(first, "ID") |> Option.or("")],
+    scope: Main,
+    path: "0",
+  )
+  (node, notes) = tree(first, place)
+  problems = List.append(problems_of(notes), List.append(miswired(notes, given), misnamed(notes)))
+  if List.length(problems) > 0 { fail Invalid(problems:) } else { node }
+}
+
+fn problems_of(notes: List[Note]) -> List[Problem] {
+  List.flat_map(
+    notes,
+    |n| n match {
+      Bad(problem:) -> [problem]
+      _             -> []
+    },
+  )
+}
+
+# Keys that are read but never written, and keys that are used as two kinds.
+fn miswired(notes: List[Note], given: List[String]) -> List[Problem] {
+  written = List.append(
+    given,
+    List.flat_map(
+      notes,
+      |n| n match {
+        Wire(key:, writes: True, ..) -> [key]
+        _                            -> []
+      },
+    ),
+  )
+  (_, found) = List.fold(
+    notes,
+    from: (Map.empty(), []),
+    f: |(kinds, found), n| n match {
+      Wire(line:, key:, kind:, writes:) -> {
+        lost = if writes || List.any(written, |w| w == key) {
+          []
+        } else {
+          [Problem(line:, reason: "nothing writes {#{key}}")]
+        }
+        (kinds2, clash) = (kind, Map.get(kinds, key)) match {
+          ("", _)   -> (kinds, [])
+          (_, None) -> (Map.insert(kinds, key, (kind, line)), [])
+          (_, Some((k, _))) where k == kind -> (kinds, [])
+          (_, Some((k, l))) -> (
+            kinds,
+            [Problem(line:, reason: "{#{key}} is used as #{kind}, but as #{k} in line #{l}")],
+          )
+        }
+        (kinds2, List.append(found, List.append(lost, clash)))
+      }
+      _ -> (kinds, found)
+    },
+  )
+  found
+}
+
+# Two conditions with one name.
+fn misnamed(notes: List[Note]) -> List[Problem] {
+  (_, found) = List.fold(
+    notes,
+    from: (Map.empty(), []),
+    f: |(names, found), n| n match {
+      Named(line:, name:, what:) -> Map.get(names, name) match {
+        None -> (Map.insert(names, name, (what, line)), found)
+        Some((w, l)) -> if w == what {
+          (names, found)
+        } else {
+          (
+            names,
+            List.append(
+              found,
+              [Problem(line:, reason: "another condition is named #{name} in line #{l}")],
+            ),
+          )
+        }
+      }
+      _ -> (names, found)
+    },
+  )
+  found
+}
+
+# Stands for a node with a problem. It never runs.
+fn hole[R]() -> Node[Step[{ Board, R }]] {
+  Lib.sequence("?", [])
+}
+
+fn tree[R](e: Elem, place: Place[R]) -> (Node[Step[{ Board, R }]], List[Note]) {
+  e.children match {
+    [child] -> node(child, place)
+    _       -> (hole(), bad(e, "<BehaviorTree> needs one child"))
+  }
+}
+
+fn child_place[R](place: Place[R], i: Int) -> Place[R] {
+  Place(path: "#{place.path}/#{i}", ..place)
+}
+
+fn node[R](e: Elem, place: Place[R]) -> (Node[Step[{ Board, R }]], List[Note]) {
+  label = attr(e, "name") |> Option.or(e.tag)
+  e.tag match {
+    "Sequence" -> {
+      (cs, p) = many(e, place, [])
+      (Lib.sequence(label, cs), p)
+    }
+    "Fallback" -> {
+      (cs, p) = many(e, place, [])
+      (Lib.fallback(label, cs), p)
+    }
+    "Parallel" -> {
+      (cs, p) = many(e, place, ["success_count", "failure_count"])
+      n = List.length(cs)
+      all = attr(e, "success_count") match {
+        None    -> True
+        Some(v) -> v == "-1" || v == Int.to_string(n)
+      }
+      first = attr(e, "failure_count") match {
+        None    -> True
+        Some(v) -> v == "1"
+      }
+      (
+        Lib.parallel(label, cs),
+        if all && first {
+          p
+        } else {
+          List.append(
+            bad(e, "<Parallel> is supported with success_count = all and failure_count = 1 only"),
+            p,
+          )
+        },
+      )
+    }
+    "Inverter" -> {
+      (c, p) = one(e, place, [])
+      (Lib.inverter(label, c), p)
+    }
+    "ForceSuccess" -> {
+      (c, p) = one(e, place, [])
+      (Lib.force(label, True, c), p)
+    }
+    "ForceFailure" -> {
+      (c, p) = one(e, place, [])
+      (Lib.force(label, False, c), p)
+    }
+    "RetryUntilSuccessful" -> {
+      (c, p) = one(e, place, ["num_attempts"])
+      (n, p2) = positive(e, "num_attempts")
+      (Lib.retry(label, n, c), List.append(p2, p))
+    }
+    "Timeout" -> {
+      (c, p) = one(e, place, ["msec"])
+      (ms, p2) = positive(e, "msec")
+      (Lib.timeout(label, (ms - 1) / place.period + 1, c), List.append(p2, p))
+    }
+    "ReactiveSequence" -> {
+      (n, p) = reactive(e, e.children, place)
+      (n, List.append(extra(e, []), p))
+    }
+    "SubTree"       -> subtree(e, place)
+    "SetBlackboard" -> set_blackboard(e, label, place)
+    "Script"        -> script(e, label, place)
+    _ -> leaf(e, place.leaves) match {
+      (Some(Does(make:, ..)), id, p) -> made(e, id, p, place, |ports| {
+        run = make(ports).run
+        Lib.action(called(e, id), || run())
+      })
+      (Some(Asks(make:, ..)), id, p) -> {
+        (name, what) = asked(e, id, place.scope)
+        made(e, id, [Named(line: e.line, name:, what:), ..p], place, |ports| {
+          check = make(ports).check
+          Lib.Condition(name:, step: testing(name, check))
+        })
+      }
+      (None, _, p) -> (hole(), p)
+    }
+  }
+}
+
+fn testing[R](name: String, check: fn() -> Bool fails Failed uses { R }) -> Step[{ Board, R }] {
+  Step(run: || if check() { () } else { fail Failed(reason: "#{name} is false") })
+}
+
+fn many[R](
+  e: Elem,
+  place: Place[R],
+  allowed: List[String],
+) -> (List[Node[Step[{ Board, R }]]], List[Note]) {
+  built = List.range(0, List.length(e.children))
+    |> List.zip(e.children)
+    |> List.map(|(i, c)| node(c, child_place(place, i)))
+  empty = if List.length(built) == 0 { bad(e, "<#{e.tag}> has no children") } else { [] }
+  (
+    List.map(built, |(n, _)| n),
+    List.append(extra(e, allowed), List.append(empty, List.flat_map(built, |(_, p)| p))),
+  )
+}
+
+fn one[R](
+  e: Elem,
+  place: Place[R],
+  allowed: List[String],
+) -> (Node[Step[{ Board, R }]], List[Note]) {
+  e.children match {
+    [c] -> {
+      (n, p) = node(c, child_place(place, 0))
+      (n, List.append(extra(e, allowed), p))
+    }
+    _ -> (hole(), List.append(extra(e, allowed), bad(e, "<#{e.tag}> needs one child")))
+  }
+}
+
+# All children but the last are conditions that hold while the last runs.
+fn reactive[R](
+  e: Elem,
+  children: List[Elem],
+  place: Place[R],
+) -> (Node[Step[{ Board, R }]], List[Note]) {
+  children match {
+    []     -> (hole(), bad(e, "<ReactiveSequence> has no children"))
+    [last] -> node(last, child_place(place, 0))
+    [c, ..rest] -> {
+      (inner, p) = reactive(e, rest, child_place(place, 0))
+      (outer, p2) = leaf(c, place.leaves) match {
+        (Some(Asks(make:, ..)), id, found) -> {
+          (name, what) = asked(c, id, place.scope)
+          made(c, id, [Named(line: c.line, name:, what:), ..found], place, |ports| {
+            check = make(ports).check
+            Lib.Guard(name:, check: testing(name, check), child: inner)
+          })
+        }
+        (Some(Does(..)), id, found) -> (
+          hole(),
+          List.append(
+            found,
+            bad(c, "#{id} is an action; in <ReactiveSequence> only the last child may be one"),
+          ),
+        )
+        (None, _, _) -> (
+          hole(),
+          bad(
+            c,
+            "<#{c.tag}> is not a known condition; in <ReactiveSequence> all children but the last must be conditions",
+          ),
+        )
+      }
+      (outer, List.append(p2, p))
+    }
+  }
+}
+
+fn subtree[R](e: Elem, place: Place[R]) -> (Node[Step[{ Board, R }]], List[Note]) {
+  auto = attr(e, "_autoremap") match {
+    Some("true") -> True
+    Some("1")    -> True
+    _            -> False
+  }
+  hidden = List.filter(e.attrs, |(k, _)| String.starts_with(k, "_") && k != "_autoremap")
+    |> List.flat_map(|(k, _)| bad(e, "<SubTree> has no attribute #{k}"))
+  links = List.filter(ports_of(e), |(k, _)| !String.starts_with(k, "_"))
+    |> List.map(|(k, v)| (k, resolve(place.scope, k, v)))
+  attr(e, "ID") match {
+    None -> (hole(), bad(e, "<SubTree> needs an ID"))
+    Some(id) -> if List.any(place.open, |x| x == id) {
+      (hole(), bad(e, "tree #{id} contains itself"))
+    } else {
+      List.filter(place.trees, |(k, _)| k == id) match {
+        [(_, t), ..] -> {
+          scope = Inner(prefix: "#{id}@#{place.path}.", links:, auto:, outer: place.scope)
+          (n, p) = tree(t, Place(open: [id, ..place.open], scope:, ..place))
+          (n, List.append(hidden, p))
+        }
+        [] -> (hole(), bad(e, "there is no tree #{id}"))
+      }
+    }
+  }
+}
+
+# `output_key` is a key, with or without the braces.
+fn set_blackboard[R](
+  e: Elem,
+  label: String,
+  place: Place[R],
+) -> (Node[Step[{ Board, R }]], List[Note]) {
+  (attr(e, "value"), attr(e, "output_key")) match {
+    (Some(v), Some(k)) -> {
+      to = resolve(place.scope, "output_key", if String.starts_with(k, "{") { k } else { "{#{k}}" })
+      (n, p) = assign(e, label, [(to, resolve(place.scope, "value", v))])
+      (n, List.append(extra(e, ["value", "output_key"]), p))
+    }
+    _ -> (hole(), bad(e, "<SetBlackboard> needs value and output_key"))
+  }
+}
+
+# Only assignments of a value or of another key: `a := 1; b = 'text'; c := a`.
+fn script[R](e: Elem, label: String, place: Place[R]) -> (Node[Step[{ Board, R }]], List[Note]) {
+  attr(e, "code") match {
+    None -> (hole(), bad(e, "<Script> needs code"))
+    Some(code) -> {
+      (n, p) = assign(
+        e,
+        label,
+        assignments(code) |> List.map(
+          |(k, v)| (
+            find(place.scope, k),
+            v match {
+              Const(..) -> v
+              Key(key:) -> find(place.scope, key)
+            },
+          ),
+        ),
+      )
+      (n, List.append(extra(e, ["code"]), p))
+    } escape {
+      BadPort(reason:) -> (hole(), bad(e, "<Script> #{reason}"))
+    }
+  }
+}
+
+fn assignments(code: String) -> List[(String, Ref)] fails BadPort {
+  List.filter(statements(String.chars(code), [], False), |s| String.trim(s) != "") |> List.map(|s| {
+    String.split(s, "=") match {
+      [left, right, ..more] -> {
+        l = String.trim(left)
+        key = if String.ends_with(l, ":") {
+          String.trim(String.join(String.split(l, ":"), ""))
+        } else {
+          l
+        }
+        value = String.trim(String.join([right, ..more], "="))
+        if is_name(key) {
+          (key, literal(value))
+        } else {
+          fail BadPort(reason: "cannot do: #{String.trim(s)}")
+        }
+      }
+      _ -> fail BadPort(reason: "cannot do: #{String.trim(s)}")
+    }
+  })
+}
+
+# Splits at `;` outside of quotes.
+fn statements(rest: List[String], seen: List[String], quoted: Bool) -> List[String] {
+  done = || String.concat(List.reverse(seen))
+  rest match {
+    []          -> [done()]
+    [";", ..more] where !quoted -> [done(), ..statements(more, [], False)]
+    [c, ..more] -> statements(more, [c, ..seen], if c == "'" { !quoted } else { quoted })
+  }
+}
+
+fn literal(s: String) -> Ref fails BadPort {
+  String.split(s, "'") match {
+    ["", inside, ""] -> Const(value: inside)
+    [_] -> if is_name(s) && s != "true" && s != "false" {
+      Key(key: s)
+    } else {
+      if s == "true" || s == "false" {
+        Const(value: s)
+      } else {
+        _ = Float.parse(s) escape {
+          ParseError(..) -> fail BadPort(reason: "can only assign a value or a key, not: #{s}")
+        }
+        Const(value: s)
+      }
+    }
+    _                -> fail BadPort(reason: "can only assign a value or a key, not: #{s}")
+  }
+}
+
+# Letters, digits, `_`, and `@` in front; no digit in front.
+fn is_name(s: String) -> Bool {
+  letter = |x| (x >= 97 && x <= 122) || (x >= 65 && x <= 90) || x == 95 || x > 127
+  String.code_points(s) match {
+    [x, ..rest] -> (letter(x) || x == 64) && List.all(rest, |y| letter(y) || (y >= 48 && y <= 57))
+    []          -> False
+  }
+}
+
+fn assign[R](
+  e: Elem,
+  label: String,
+  pairs: List[(Ref, Ref)],
+) -> (Node[Step[{ Board, R }]], List[Note]) {
+  wire = |ref, writes| ref match {
+    Key(key:)     -> [Wire(line: e.line, key:, kind: "", writes:)]
+    Const(value:) -> if writes { bad(e, "<#{e.tag}> writes to the value #{value}") } else { [] }
+  }
+  any = Blackboard.text()
+  slot = |ref| ref match {
+    Key(key:)     -> At(key:, kind: any)
+    Const(value:) -> Fixed(value:)
+  }
+  moves = List.map(pairs, |(to, from)| (slot(to), slot(from)))
+  node = Lib.action(
+    label,
+    || List.each(moves, |(to, from)| Blackboard.write(to, Blackboard.read(from))),
+  )
+  (node, List.flat_map(pairs, |(to, from)| List.append(wire(from, False), wire(to, True))))
+}
+
+# The leaf that `e` names, its ID, and the problems.
+fn leaf[R](e: Elem, leaves: List[Leaf[R]]) -> (Option[Leaf[R]], String, List[Note]) {
+  long = e.tag == "Action" || e.tag == "Condition"
+  id = if long { attr(e, "ID") |> Option.or("") } else { e.tag }
+  if long && id == "" {
+    (None, id, bad(e, "<#{e.tag}> needs an ID"))
+  } else {
+    List.filter(leaves, |l| id_of(l) == id) match {
+      [] -> (None, id, bad(e, "#{id} is not a known node"))
+      [l, ..] -> {
+        kind = l match {
+          Does(..) -> "Action"
+          Asks(..) -> "Condition"
+        }
+        wrong = if long && e.tag != kind {
+          bad(e, "#{id} is not of the kind <#{e.tag}>")
+        } else {
+          []
+        }
+        below = if List.length(e.children) > 0 { bad(e, "#{id} cannot have children") } else { [] }
+        id_twice = if !long && attr(e, "ID") != None {
+          bad(e, "<#{id}> has no attribute ID")
+        } else {
+          []
+        }
+        (Some(l), id, List.append(wrong, List.append(below, id_twice)))
+      }
+    }
+  }
+}
+
+fn id_of[R](l: Leaf[R]) -> String {
+  l match {
+    Does(id:, ..) -> id
+    Asks(id:, ..) -> id
+  }
+}
+
+type Noted(line: Int, asked: List[String], wires: List[Note])
+
+handler Notes: Wiring {
+  fn asked(port) {
+    noted <- State[Noted]
+    noted.update(|n| Noted(asked: [port, ..n.asked], ..n))
+  }
+  fn wired(key, kind, writes) {
+    noted <- State[Noted]
+    noted.update(
+      |n| Noted(wires: List.append(n.wires, [Wire(line: n.line, key:, kind:, writes:)]), ..n),
+    )
+  }
+}
+
+fn made[R](
+  e: Elem,
+  id: String,
+  found: List[Note],
+  place: Place[R],
+  make: fn(Ports) -> Node[Step[{ Board, R }]] fails BadPort uses { Wiring },
+) -> (Node[Step[{ Board, R }]], List[Note]) {
+  ports = Ports(
+    values: List.fold(ports_of(e), from: Map.empty(), f: |m, (k, v)| Map.insert(m, k, v)),
+    scope: place.scope,
+  )
+  ((n, p), noted) = State.run(
+    Noted(line: e.line, asked: [], wires: []),
+    || with Notes {
+      (make(ports), []) escape {
+        BadPort(reason:) -> (hole(), bad(e, "#{id}: #{reason}"))
+      }
+    },
+  )
+  # After a bad port the ports behind it were not asked for.
+  unasked = if List.length(p) > 0 { [] } else { extra(e, ["ID", ..noted.asked]) }
+  (n, List.append(found, List.append(p, List.append(unasked, noted.wires))))
+}
+
+fn ports_of(e: Elem) -> List[(String, String)] {
+  List.filter(e.attrs, |(k, _)| k != "ID" && k != "name")
+}
+
+fn called(e: Elem, id: String) -> String {
+  attr(e, "name") |> Option.or(id)
+}
+
+# The name of a condition and what it looks at. `Check` knows conditions by their names, so another
+# value or key is another name: ports are part of it unless `name` is given, and always if a key
+# belongs to one use of a SubTree.
+fn asked(e: Elem, id: String, scope: Scope) -> (String, String) {
+  refs = List.map(ports_of(e), |(k, v)| (k, resolve(scope, k, v)))
+  ports = List.map(
+    refs,
+    |(k, ref)| ref match {
+      Const(value:) -> "#{k}=#{value}"
+      Key(key:)     -> "#{k}={#{key}}"
+    },
+  )
+  what = if List.length(ports) == 0 { id } else { "#{id}(#{String.join(ports, ", ")})" }
+  own = List.any(
+    refs,
+    |(_, ref)| ref match {
+      Key(key:) -> String.contains(key, "@")
+      _         -> False
+    },
+  )
+  attr(e, "name") match {
+    None    -> (what, what)
+    Some(n) -> (if own { "#{n}(#{String.join(ports, ", ")})" } else { n }, what)
+  }
+}
+
+# The attributes that `e` cannot have.
+fn extra(e: Elem, allowed: List[String]) -> List[Note] {
+  List.filter(e.attrs, |(k, _)| k != "name" && !List.any(allowed, |a| a == k))
+    |> List.flat_map(|(k, _)| bad(e, "<#{e.tag}> has no attribute #{k}"))
+}
+
+fn positive(e: Elem, key: String) -> (Int, List[Note]) {
+  attr(e, key) match {
+    None -> (1, bad(e, "<#{e.tag}> needs #{key}"))
+    Some(v) -> {
+      n = Int.parse(v) escape {
+        ParseError(..) -> 0
+      }
+      if n > 0 { (n, []) } else { (1, bad(e, "#{key} is not a positive integer: #{v}")) }
+    }
+  }
+}

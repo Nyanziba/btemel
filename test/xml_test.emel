@@ -1,0 +1,484 @@
+import Blackboard.{BadValue, Board, Kind, Slot}
+import Check.{Broken, Holds, UnknownAction}
+import Lib.{Failed, Node, Outcome, Step, Stopped, Succeeded, Ticker}
+import Std.Clock.{TestClock}
+import Std.Instant.{Instant}
+import Std.State.{State}
+import Xml.{Invalid, Leaf, Problem, Test}
+
+type Log(entries: List[String])
+
+fn note(entry: String) -> () uses { State[Log] } {
+  log <- State[Log]
+  log.update(|l| Log(entries: List.append(l.entries, [entry])))
+}
+
+fn seen(entry: String) -> Int uses { State[Log] } {
+  log <- State[Log]
+  List.length(List.filter(log.get().entries, |e| e == entry))
+}
+
+# Notes `id`, takes a tick, and fails in its first `failures` runs.
+fn does(id: String, failures: Int) -> Leaf[{ Board, State[Log], Ticker }] {
+  Xml.action(
+    id,
+    |_| Step(run: || {
+      ticker <- Ticker
+      note(id)
+      ticker.next()
+      if seen(id) <= failures { fail Failed(reason: id) } else { () }
+    }),
+  )
+}
+
+fn asks(id: String, value: Bool) -> Leaf[{ Board, State[Log], Ticker }] {
+  Xml.condition(id, |_| Test(check: || value))
+}
+
+fn play(tree: Node[Step[{ Board, State[Log], Ticker }]]) -> (Outcome, List[String]) uses { Async } {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  ((outcome, log), _) = State.run(
+    start,
+    || with TestClock {
+      State.run(Log(entries: []), || {
+        (outcome, _) = Blackboard.run([("given", "from outside")], || Lib.run(tree, 10, |_| ()))
+        outcome
+      })
+    },
+  )
+  (outcome, log.entries)
+}
+
+fn wrong(body: String, leaves: List[Leaf[{ Board, State[Log], Ticker }]]) -> List[(Int, String)] {
+  {
+    _ = Xml.load(
+      "<root BTCPP_format=\"4\">\n<BehaviorTree>\n#{body}\n</BehaviorTree></root>",
+      leaves,
+      10,
+      [],
+    )
+    []
+  } escape {
+    Invalid(problems:) -> List.map(problems, |p| (p.line, p.reason))
+  }
+}
+
+fn read(
+  body: String,
+  leaves: List[Leaf[{ Board, State[Log], Ticker }]],
+) -> Node[Step[{ Board, State[Log], Ticker }]] {
+  Xml.load(
+    "<root BTCPP_format='4'><BehaviorTree ID='T'>#{body}</BehaviorTree></root>",
+    leaves,
+    10,
+    [],
+  ) escape {
+    Invalid(problems:) -> panic("#{problems}")
+  }
+}
+
+fn drawn(tree: Node[Step[{ Board, State[Log], Ticker }]]) -> String {
+  Lib.render(tree, Lib.unstarted())
+}
+
+# examples/t05_crossdoor.cpp of BehaviorTree.CPP, unchanged.
+const CROSSDOOR: String = "<root BTCPP_format=\"4\">\n\n    <BehaviorTree ID=\"MainTree\">\n        <Sequence>\n            <Fallback>\n                <Inverter>\n                    <IsDoorClosed/>\n                </Inverter>\n                <SubTree ID=\"DoorClosed\"/>\n            </Fallback>\n            <PassThroughDoor/>\n        </Sequence>\n    </BehaviorTree>\n\n    <BehaviorTree ID=\"DoorClosed\">\n        <Fallback>\n            <OpenDoor/>\n            <RetryUntilSuccessful num_attempts=\"5\">\n                <PickLock/>\n            </RetryUntilSuccessful>\n            <SmashDoor/>\n        </Fallback>\n    </BehaviorTree>\n\n</root>"
+
+# examples/t01_build_your_first_tree.cpp of BehaviorTree.CPP, unchanged.
+const FIRST: String = "<root BTCPP_format=\"4\" >\n\n     <BehaviorTree ID=\"MainTree\">\n        <Sequence name=\"root_sequence\">\n            <CheckBattery   name=\"battery_ok\"/>\n            <OpenGripper    name=\"open_gripper\"/>\n            <ApproachObject name=\"approach_object\"/>\n            <CloseGripper   name=\"close_gripper\"/>\n        </Sequence>\n     </BehaviorTree>\n\n </root>"
+
+fn crossdoor(closed: Bool) -> Node[Step[{ Board, State[Log], Ticker }]] {
+  leaves = [
+    asks("IsDoorClosed", closed),
+    does("OpenDoor", 9),
+    does("PickLock", 2),
+    does("SmashDoor", 0),
+    does("PassThroughDoor", 0),
+  ]
+  Xml.load_tree(CROSSDOOR, "MainTree", leaves, 10, []) escape {
+    Invalid(problems:) -> panic("#{problems}")
+  }
+}
+
+@test
+fn the_crossdoor_example_runs() {
+  assert play(crossdoor(True))
+    == (Succeeded, ["OpenDoor", "PickLock", "PickLock", "PickLock", "PassThroughDoor"])
+  assert play(crossdoor(False)) == (Succeeded, ["PassThroughDoor"])
+}
+
+@test
+fn the_crossdoor_example_can_be_checked() {
+  # Nobody smashes an open door, but the lock is picked without looking at the door again.
+  Check.check(crossdoor(True), [Check.never("OpenDoor", "IsDoorClosed", False)], 1000) match {
+    Broken(trace:, ..) -> assert List.length(trace) == 2
+    _                  -> panic("holds")
+  } escape {
+    UnknownAction(name:) -> panic(name)
+  }
+}
+
+@test
+fn the_first_example_runs() {
+  leaves = [
+    asks("CheckBattery", True),
+    does("OpenGripper", 0),
+    does("ApproachObject", 0),
+    does("CloseGripper", 0),
+  ]
+  tree = Xml.load(FIRST, leaves, 10, []) escape {
+    Invalid(problems:) -> panic("#{problems}")
+  }
+  assert play(tree) == (Succeeded, ["OpenGripper", "ApproachObject", "CloseGripper"])
+  assert drawn(tree)
+    == "· root_sequence [Sequence]\n  · battery_ok?\n  · open_gripper\n  · approach_object\n  · close_gripper"
+}
+
+@test
+fn a_reactive_sequence_is_a_guard() {
+  tree = read(
+    "<ReactiveSequence><Ok/><Condition ID='Ready'/><Action ID='Move'/></ReactiveSequence>",
+    [asks("Ok", True), asks("Ready", True), does("Move", 0)],
+  )
+  assert drawn(tree) == "· Ok? [Guard]\n  · Ready? [Guard]\n    · Move"
+}
+
+@test
+fn ports_are_read_when_the_tree_is_loaded() {
+  walk = Xml.action("Walk", |p| {
+    steps = Xml.int(p, "steps")
+    to = Xml.text(p, "to")
+    Step(run: || note("#{to} #{steps}"))
+  })
+  above = Xml.condition("Above", |p| {
+    min = Xml.int(p, "min")
+    Test(check: || min < 30)
+  })
+  tree = read(
+    "<Sequence><Above min='20'/><Walk steps=\"5\" to='A &amp; &lt;B&gt;'/></Sequence>",
+    [walk, above],
+  )
+  assert play(tree) == (Succeeded, ["A & <B> 5"])
+  # Conditions with other ports are other conditions.
+  assert drawn(tree) == "· Sequence [Sequence]\n  · Above(min=20)?\n  · Walk"
+  assert wrong(
+    "<Sequence>\n<Walk to='x'/>\n<Walk steps='many' to='x'/>\n<Walk step='5' steps='1' to='x'/>\n</Sequence>",
+    [walk],
+  )
+    == [
+      (4, "Walk: port steps is missing"),
+      (5, "Walk: port steps is not an integer: many"),
+      (6, "<Walk> has no attribute step"),
+    ]
+}
+
+@test
+fn milliseconds_become_ticks() {
+  assert drawn(read("<Timeout msec='25'><A/></Timeout>", [does("A", 0)]))
+    == "· Timeout [Timeout 3]\n  · A"
+  assert drawn(read("<Timeout msec='20'><A/></Timeout>", [does("A", 0)]))
+    == "· Timeout [Timeout 2]\n  · A"
+}
+
+@test
+fn all_problems_are_listed_with_their_lines() {
+  body = "<Sequence>\n<Mvoe/>\n<Repeat num_cycles='3'><A/></Repeat>\n<Parallel success_count='1'><A/><A/></Parallel>\n<A _skipIf='x'/>\n<Retry/>\n<SubTree ID='None'/>\n<Say it='{key}'/>\n</Sequence>"
+  say = Xml.action("Say", |p| {
+    it = Xml.input(p, "it", Blackboard.text())
+    Step(run: || note(it.read()))
+  })
+  assert wrong(body, [does("A", 0), say])
+    == [
+      (4, "Mvoe is not a known node"),
+      (5, "Repeat is not a known node"),
+      (6, "<Parallel> is supported with success_count = all and failure_count = 1 only"),
+      (7, "<A> has no attribute _skipIf"),
+      (8, "Retry is not a known node"),
+      (9, "there is no tree None"),
+      (10, "nothing writes {key}"),
+    ]
+}
+
+@test
+fn an_action_before_the_end_of_a_reactive_sequence_is_a_problem() {
+  assert wrong("<ReactiveSequence><A/><A/></ReactiveSequence>", [does("A", 0)])
+    == [(3, "A is an action; in <ReactiveSequence> only the last child may be one")]
+}
+
+@test
+fn broken_xml_is_a_problem() {
+  assert wrong("<Sequence>\n<A>\n</Sequence>", [does("A", 0)]) == [(5, "</Sequence> closes <A>")]
+  assert wrong("<A x='1' x='2'/>", [does("A", 0)]) == [(3, "x is given twice")]
+  assert wrong("<A/> hello", [does("A", 0)]) == [(3, "text is not allowed in <BehaviorTree>")]
+  assert wrong("<!-- <A/>", [does("A", 0)]) == [(3, "no --> after this")]
+}
+
+@test
+fn a_tree_that_contains_itself_is_a_problem() {
+  source = "<root BTCPP_format='4' main_tree_to_execute='a'>\n<BehaviorTree ID='a'><SubTree ID='b'/></BehaviorTree>\n<BehaviorTree ID='b'><SubTree ID='a'/></BehaviorTree></root>"
+  leaves: List[Leaf[{ Board, State[Log], Ticker }]] = []
+  got = {
+    _ = Xml.load(source, leaves, 10, [])
+    []
+  } escape {
+    Invalid(problems:) -> problems
+  }
+  assert got == [Problem(line: 3, reason: "tree a contains itself")]
+}
+
+# ---- the blackboard
+
+# examples/t02_basic_ports.cpp, t03_generic_ports.cpp and t06_subtree_port_remapping.cpp of
+# BehaviorTree.CPP, unchanged.
+const PORTS: String = "<root BTCPP_format=\"4\" >\n\n     <BehaviorTree ID=\"MainTree\">\n        <Sequence name=\"root\">\n            <SaySomething     message=\"hello\" />\n            <SaySomething2    message=\"this works too\" />\n            <ThinkWhatToSay   text=\"{the_answer}\"/>\n            <SaySomething2    message=\"{the_answer}\" />\n        </Sequence>\n     </BehaviorTree>\n\n </root>"
+
+const GENERIC: String = "<root BTCPP_format=\"4\" >\n     <BehaviorTree ID=\"MainTree\">\n        <Sequence name=\"root\">\n            <CalculateGoal   goal=\"{GoalPosition}\" />\n            <PrintTarget     target=\"{GoalPosition}\" />\n            <Script          code=\"OtherGoal='-1;3'\" />\n            <PrintTarget     target=\"{OtherGoal}\" />\n        </Sequence>\n     </BehaviorTree>\n </root>"
+
+const REMAPPING: String = "<root BTCPP_format=\"4\">\n\n    <BehaviorTree ID=\"MainTree\">\n        <Sequence>\n            <Script code=\" move_goal='1;2;3' \" />\n            <SubTree ID=\"MoveRobot\" target=\"{move_goal}\" result=\"{move_result}\" />\n            <SaySomething message=\"{move_result}\"/>\n        </Sequence>\n    </BehaviorTree>\n\n    <BehaviorTree ID=\"MoveRobot\">\n        <Fallback>\n            <Sequence>\n                <MoveBase  goal=\"{target}\"/>\n                <Script code=\" result:='goal reached' \" />\n            </Sequence>\n            <ForceFailure>\n                <Script code=\" result:='error' \" />\n            </ForceFailure>\n        </Fallback>\n    </BehaviorTree>\n\n</root>"
+
+type Point(x: Float, y: Float)
+
+fn point() -> Kind[Point] {
+  Kind(
+    name: "point",
+    parse: |s| {
+      String.split(s, ";") match {
+        [x, y] -> Point(x: Float.parse(x), y: Float.parse(y)) escape {
+          ParseError(..) -> fail BadValue(reason: "not a point: #{s}")
+        }
+        _ -> fail BadValue(reason: "not a point: #{s}")
+      }
+    },
+    show: |p| "#{p.x};#{p.y}",
+  )
+}
+
+fn says(id: String) -> Leaf[{ Board, State[Log], Ticker }] {
+  Xml.action(id, |p| {
+    message = Xml.input(p, "message", Blackboard.text())
+    Step(run: || note(message.read()))
+  })
+}
+
+fn sets(id: String, port: String, value: String) -> Leaf[{ Board, State[Log], Ticker }] {
+  Xml.action(id, |p| {
+    out = Xml.output(p, port, Blackboard.text())
+    Step(run: || out.write(value))
+  })
+}
+
+fn loaded(
+  source: String,
+  leaves: List[Leaf[{ Board, State[Log], Ticker }]],
+) -> Node[Step[{ Board, State[Log], Ticker }]] {
+  Xml.load_tree(source, "MainTree", leaves, 10, []) escape {
+    Invalid(problems:) -> panic("#{problems}")
+  }
+}
+
+@test
+fn the_ports_example_runs() {
+  tree = loaded(
+    PORTS,
+    [
+      says("SaySomething"),
+      says("SaySomething2"),
+      sets("ThinkWhatToSay", "text", "The answer is 42"),
+    ],
+  )
+  assert play(tree) == (Succeeded, ["hello", "this works too", "The answer is 42"])
+}
+
+@test
+fn the_generic_ports_example_runs() {
+  goal = Xml.action("CalculateGoal", |p| {
+    out = Xml.output(p, "goal", point())
+    Step(run: || out.write(Point(x: 1.1, y: 2.3)))
+  })
+  print = Xml.action("PrintTarget", |p| {
+    target = Xml.input(p, "target", point())
+    Step(run: || {
+      at = target.read()
+      note("#{at.x} #{at.y}")
+    })
+  })
+  assert play(loaded(GENERIC, [goal, print])) == (Succeeded, ["1.1 2.3", "-1.0 3.0"])
+}
+
+fn move_base(blocked: Bool) -> Leaf[{ Board, State[Log], Ticker }] {
+  Xml.action("MoveBase", |p| {
+    goal = Xml.input(p, "goal", Blackboard.text())
+    Step(run: || {
+      ticker <- Ticker
+      note("to #{goal.read()}")
+      ticker.next()
+      if blocked { fail Failed(reason: "blocked") } else { () }
+    })
+  })
+}
+
+@test
+fn the_subtree_remapping_example_runs() {
+  assert play(loaded(REMAPPING, [says("SaySomething"), move_base(False)]))
+    == (Succeeded, ["to 1;2;3", "goal reached"])
+  assert play(loaded(REMAPPING, [says("SaySomething"), move_base(True)]))
+    == (Stopped(reason: "ForceFailure"), ["to 1;2;3"])
+}
+
+@test
+fn a_misspelt_key_is_found_before_the_tree_runs() {
+  body = "<Sequence>\n<Think text='{goal}'/>\n<Say message='{goall}'/>\n</Sequence>"
+  assert wrong(body, [says("Say"), sets("Think", "text", "x")]) == [(5, "nothing writes {goall}")]
+}
+
+fn walks() -> Leaf[{ Board, State[Log], Ticker }] {
+  Xml.action("Walk", |p| {
+    steps = Xml.input(p, "steps", Blackboard.int())
+    Step(run: || note("#{steps.read()}"))
+  })
+}
+
+@test
+fn a_key_used_as_two_kinds_is_found_before_the_tree_runs() {
+  body = "<Sequence>\n<Think text='{n}'/>\n<Walk steps='{n}'/>\n</Sequence>"
+  assert wrong(body, [walks(), sets("Think", "text", "x")])
+    == [(5, "{n} is used as int, but as text in line 4")]
+}
+
+# A Script writes text, so what it wrote is looked at when it is read.
+@test
+fn a_script_can_write_a_value_of_the_wrong_kind() {
+  tree = read(
+    "<Sequence><Script code='n := 3; m := n'/><Walk steps='{m}'/><Script code=\"n := 'three'\"/><Walk steps='{n}'/></Sequence>",
+    [walks()],
+  )
+  assert play(tree) == (Stopped(reason: "{n} is not an integer: three"), ["3"])
+}
+
+@test
+fn writing_to_a_value_is_a_problem() {
+  assert wrong("<Think text='x'/>", [sets("Think", "text", "x")])
+    == [(3, "Think: port text is written to, but is the value x")]
+}
+
+@test
+fn a_key_that_has_no_value_yet_fails_the_node() {
+  tree = read(
+    "<Sequence><Say message='{late}'/><SetBlackboard value='1' output_key='late'/></Sequence>",
+    [says("Say")],
+  )
+  assert play(tree) == (Stopped(reason: "{late} has no value yet"), [])
+}
+
+@test
+fn the_program_can_give_values() {
+  tree = Xml.load(
+    "<root BTCPP_format='4'><BehaviorTree><Say message='{given}'/></BehaviorTree></root>",
+    [says("Say")],
+    10,
+    ["given"],
+  ) escape {
+    Invalid(problems:) -> panic("#{problems}")
+  }
+  assert play(tree) == (Succeeded, ["from outside"])
+}
+
+fn two_trees(main: String, inner: String) -> (Outcome, List[String]) uses { Async } {
+  play(
+    loaded(
+      "<root BTCPP_format='4'><BehaviorTree ID='MainTree'><Sequence>#{main}</Sequence></BehaviorTree><BehaviorTree ID='In'><Sequence>#{inner}</Sequence></BehaviorTree></root>",
+      [says("Say")],
+    ),
+  )
+}
+
+# The same names inside, and in both uses of the tree, are other keys.
+@test
+fn a_subtree_has_its_own_keys() {
+  main = "<Script code='x := 1'/><SubTree ID='In' y='a'/><SubTree ID='In' y='b'/><Say message='{x}'/>"
+  assert two_trees(main, "<SetBlackboard value='{y}' output_key='x'/><Say message='{x}'/>")
+    == (Succeeded, ["a", "b", "1"])
+}
+
+@test
+fn a_subtree_can_share_keys() {
+  (_, auto) = two_trees(
+    "<Script code='x := 1'/><SubTree ID='In' _autoremap='true'/><Say message='{x}'/>",
+    "<Say message='{x}'/><Script code='x := 2'/>",
+  )
+  assert auto == ["1", "2"]
+  (_, same) = two_trees("<Script code='x := 1'/><SubTree ID='In' x='{=}'/>", "<Say message='{x}'/>")
+  assert same == ["1"]
+  (_, global) = two_trees("<Script code='x := 1'/><SubTree ID='In'/>", "<Say message='{@x}'/>")
+  assert global == ["1"]
+}
+
+@test
+fn a_script_only_assigns() {
+  assert wrong("<Script code='x := 1; x += 2'/>", []) == [(3, "<Script> cannot do: x += 2")]
+  assert wrong("<Script code='x := y * 2'/>", [])
+    == [(3, "<Script> can only assign a value or a key, not: y * 2")]
+  assert wrong("<Script code='x := y'/>", []) == [(3, "nothing writes {y}")]
+}
+
+fn count_up(n: Slot[Int]) -> () fails Failed uses { Board, State[Log], Ticker } {
+  ticker <- Ticker
+  note("#{n.read()}")
+  n.write(n.read() + 1)
+  ticker.next()
+  count_up(n)
+}
+
+@test
+fn a_guard_can_look_at_the_board() {
+  below = Xml.condition("Below", |p| {
+    n = Xml.input(p, "n", Blackboard.int())
+    Test(check: || n.read() < 3)
+  })
+  up = Xml.action("Up", |p| {
+    n = Xml.input(p, "n", Blackboard.int())
+    Step(run: || count_up(n))
+  })
+  tree = read(
+    "<Sequence><Script code='n := 0'/><ReactiveSequence><Below n='{n}'/><Up n='{n}'/></ReactiveSequence></Sequence>",
+    [below, up],
+  )
+  assert play(tree) == (Stopped(reason: "Below(n={n}) is false"), ["0", "1", "2"])
+}
+
+fn on() -> Leaf[{ Board, State[Log], Ticker }] {
+  Xml.condition("On", |p| {
+    x = Xml.input(p, "x", Blackboard.bool())
+    Test(check: || x.read())
+  })
+}
+
+# The two uses of `In` look at other keys, so one can be true while the other is false.
+@test
+fn conditions_on_other_keys_are_told_apart_by_check() {
+  source = "<root BTCPP_format='4'><BehaviorTree ID='MainTree'><ReactiveSequence><On x='{a}'/><SubTree ID='In' x='{b}'/></ReactiveSequence></BehaviorTree><BehaviorTree ID='In'><Fallback><On x='{x}'/><Go/></Fallback></BehaviorTree></root>"
+  tree = Xml.load_tree(source, "MainTree", [on(), does("Go", 0)], 10, ["a", "b"]) escape {
+    Invalid(problems:) -> panic("#{problems}")
+  }
+  Check.check(tree, [Check.never("Go", "On(x={a})", True)], 1000) match {
+    Broken(..) -> ()
+    _          -> panic("holds:\n#{drawn(tree)}")
+  } escape {
+    UnknownAction(name:) -> panic(name)
+  }
+}
+
+@test
+fn a_named_condition_in_a_subtree_is_told_apart() {
+  source = "<root BTCPP_format='4'><BehaviorTree ID='MainTree'><Sequence><SubTree ID='In'/><SubTree ID='In'/></Sequence></BehaviorTree><BehaviorTree ID='In'><Sequence><Script code='x := true'/><On name='ok' x='{x}'/></Sequence></BehaviorTree></root>"
+  lines = String.split(drawn(loaded(source, [on()])), "\n")
+    |> List.filter(|l| String.contains(l, "ok"))
+  assert List.length(lines) == 2
+  assert List.get(lines, 0) != List.get(lines, 1)
+}
+
+@test
+fn two_conditions_with_one_name_are_a_problem() {
+  body = "<Sequence>\n<Script code='a := true; b := true'/>\n<On name='ok' x='{a}'/>\n<On name='ok' x='{a}'/>\n<On name='ok' x='{b}'/>\n</Sequence>"
+  assert wrong(body, [on()]) == [(7, "another condition is named ok in line 5")]
+}

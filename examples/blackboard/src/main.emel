@@ -1,0 +1,94 @@
+# Nodes that share values: one finds a goal, a SubTree drives to it, a guard watches the battery.
+import Bt.{Failed, Step, Ticker}
+import Bt.Blackboard
+import Bt.Blackboard.{BadValue, Board, Kind, Slot}
+import Bt.Xml
+import Bt.Xml.{Invalid, Leaf, Test}
+import Std.Console.{Console}
+import Std.FileSystem.{FileSystem}
+import Std.Process.{Process}
+
+type Point(x: Int, y: Int)
+
+# A type of our own on the board, as "3;1".
+fn point() -> Kind[Point] {
+  Kind(
+    name: "point",
+    parse: |s| String.split(s, ";") match {
+      [x, y] -> Point(x: Int.parse(x), y: Int.parse(y)) escape {
+        ParseError(..) -> fail BadValue(reason: "not a point: #{s}")
+      }
+      _ -> fail BadValue(reason: "not a point: #{s}")
+    },
+    show: |p| "#{p.x};#{p.y}",
+  )
+}
+
+fn drive(steps: Int, left: Slot[Int]) -> () fails Failed uses { Board, Ticker } {
+  left.write(steps)
+  if steps == 0 {
+    ()
+  } else {
+    ticker <- Ticker
+    battery = Blackboard.at("battery", Blackboard.int())
+    battery.write(battery.read() - 10)
+    ticker.next()
+    drive(steps - 1, left)
+  }
+}
+
+fn leaves() -> List[Leaf[{ Board, Console, Ticker }]] {
+  [
+    Xml.action("FindGoal", |ports| {
+      goal = Xml.output(ports, "goal", point())
+      Step(run: || goal.write(Point(x: 2, y: 1)))
+    }),
+    Xml.action("DriveTo", |ports| {
+      goal = Xml.input(ports, "goal", point())
+      left = Xml.output(ports, "left", Blackboard.int())
+      Step(run: || {
+        to = goal.read()
+        drive(to.x + to.y, left)
+      })
+    }),
+    Xml.condition("BatteryAbove", |ports| {
+      min = Xml.int(ports, "min")
+      level = Xml.input(ports, "level", Blackboard.int())
+      Test(check: || level.read() > min)
+    }),
+    Xml.action("Say", |ports| {
+      message = Xml.input(ports, "message", Blackboard.text())
+      Step(run: || {
+        console <- Console
+        console.print_line(message.read())
+      })
+    }),
+  ]
+}
+
+fn show(tick: Int) -> () uses { Board, Console } {
+  board <- Board
+  console <- Console
+  values = List.map(board.all(), |(k, v)| "#{k} = #{v}")
+  console.print_line("tick #{tick}: #{List.join(values, ", ")}")
+}
+
+fn main() {
+  with Process {
+    console <- Console
+    fs <- FileSystem
+    {
+      tree = Xml.load(fs.read_text("tree.xml"), leaves(), 50, ["battery"])
+      List.each(["100", "40"], |battery| {
+        console.print_line("# battery #{battery}")
+        (outcome, _) = Blackboard.run([("battery", battery)], || Bt.run(tree, 50, |s| show(s.tick)))
+        console.print_line("#{outcome}")
+      })
+    } escape {
+      Invalid(problems:) -> List.each(
+        problems,
+        |p| console.print_line("line #{p.line}: #{p.reason}"),
+      )
+    }
+  }
+}

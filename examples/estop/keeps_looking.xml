@@ -1,0 +1,8 @@
+<root BTCPP_format="4">
+  <BehaviorTree ID="Main">
+    <ReactiveSequence>
+      <MayMove/>
+      <Drive ticks="3"/>
+    </ReactiveSequence>
+  </BehaviorTree>
+</root>

@@ -1,0 +1,377 @@
+import Lib.{
+  Failed,
+  Failure,
+  Halted,
+  Idle,
+  Node,
+  Outcome,
+  Running,
+  Snapshot,
+  Step,
+  Stopped,
+  Succeeded,
+  Success,
+  Ticker,
+}
+import Std.Clock.{Clock, TestClock}
+import Std.Instant.{Instant}
+import Std.State.{State}
+
+# What happened, in order. "|" is the start of a tick.
+type Log(entries: List[String])
+
+type Ticks(snapshots: List[Snapshot])
+
+fn note(entry: String) -> () uses { State[Log] } {
+  log <- State[Log]
+  log.update(|l| Log(entries: List.append(l.entries, [entry])))
+}
+
+fn times(entry: String) -> Int uses { State[Log] } {
+  log <- State[Log]
+  log.get().entries |> List.filter(|e| e == entry) |> List.length
+}
+
+# Notes `name` in each of `n` ticks.
+fn walk(name: String, n: Int) -> () uses { State[Log], Ticker } {
+  if n == 0 {
+    ()
+  } else {
+    ticker <- Ticker
+    note(name)
+    ticker.next()
+    walk(name, n - 1)
+  }
+}
+
+fn play(tree: Node[Step[{ Clock, State[Log], Ticker }]]) -> (Outcome, String, List[Snapshot])
+  uses { Async } {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  (((outcome, seen), log), _) = State.run(
+    start,
+    || with TestClock {
+      State.run(
+        Log(entries: []),
+        || State.run(Ticks(snapshots: []), || {
+          Lib.run(tree, 100, |s| {
+            ticks <- State[Ticks]
+            ticks.update(|t| Ticks(snapshots: List.append(t.snapshots, [s])))
+            note("|")
+          })
+        }),
+      )
+    },
+  )
+  (outcome, List.join(log.entries, " "), seen.snapshots)
+}
+
+fn last(snapshots: List[Snapshot]) -> Snapshot {
+  snapshots match {
+    []          -> Lib.unstarted()
+    [s]         -> s
+    [_, ..rest] -> last(rest)
+  }
+}
+
+@test
+fn a_failing_root_is_a_value() {
+  (outcome, _, seen) = play(
+    Lib.sequence(
+      "root",
+      [
+        Lib.action("one", || walk("one", 1)),
+        Lib.condition("never", || False),
+        Lib.action("two", || walk("two", 1)),
+      ],
+    ),
+  )
+  assert outcome == Stopped(reason: "never is false")
+  assert Lib.status(last(seen), "0") == Failure
+  assert Lib.status(last(seen), "0/0") == Success
+  assert Lib.status(last(seen), "0/2") == Idle
+}
+
+@test
+fn a_halted_action_takes_no_extra_step() {
+  (outcome, log, _) = play(
+    Lib.fallback(
+      "root",
+      [
+        Lib.guard("fresh", || times("go") < 3, Lib.action("go", || walk("go", 9))),
+        Lib.action("rest", || walk("rest", 2)),
+      ],
+    ),
+  )
+  assert outcome == Succeeded
+  # `rest` starts in the tick that halts `go`, and moves once in each tick.
+  assert log == "go | go | go | rest | rest | |"
+}
+
+@test
+fn nested_guards_and_parallel_take_no_extra_step() {
+  (_, log, seen) = play(
+    Lib.fallback(
+      "root",
+      [
+        Lib.parallel(
+          "both",
+          [
+            Lib.guard("a", || True, Lib.guard("b", || True, Lib.action("x", || walk("x", 9)))),
+            Lib.guard("c", || times("x") < 2, Lib.action("y", || walk("y", 9))),
+          ],
+        ),
+        Lib.action("rest", || walk("rest", 1)),
+      ],
+    ),
+  )
+  # The task of `y` starts first: `x` is one Guard deeper.
+  assert log == "y x | y x | rest | |"
+  assert Lib.status(last(seen), "0/0/0/0") == Halted
+}
+
+fn spin(n: Int) -> () uses { Clock } {
+  if n == 0 {
+    ()
+  } else {
+    clock <- Clock
+    if n < 0 { clock.sleep(1) } else { spin(n - 1) }
+  }
+}
+
+# The check suspends for longer than an action takes, so only the wait for the watchers holds.
+@test
+fn a_slow_check_is_waited_for() {
+  (_, log, _) = play(
+    Lib.fallback(
+      "root",
+      [
+        Lib.guard(
+          "slow",
+          || {
+            clock <- Clock
+            spin(20000)
+            clock.sleep(30)
+            times("go") < 2
+          },
+          Lib.action("go", || walk("go", 9)),
+        ),
+        Lib.action("rest", || walk("rest", 1)),
+      ],
+    ),
+  )
+  assert log == "go | go | rest | |" || log == "| go | go | rest | |"
+}
+
+@test
+fn an_action_that_waits_for_something_else_is_halted() {
+  (outcome, _, seen) = play(
+    Lib.fallback(
+      "root",
+      [
+        Lib.guard(
+          "early",
+          || times("|") < 3,
+          Lib.action("io", || {
+            clock <- Clock
+            clock.sleep(1000000)
+          }),
+        ),
+        Lib.condition("ok", || True),
+      ],
+    ),
+  )
+  assert outcome == Succeeded
+  assert Lib.status(last(seen), "0/0/0") == Halted
+}
+
+@test
+fn timeout_halts_after_its_ticks() {
+  (outcome, log, _) = play(Lib.timeout("limit", 2, Lib.action("go", || walk("go", 9))))
+  assert outcome == Stopped(reason: "limit timed out")
+  assert log == "go | go | |"
+}
+
+@test
+fn a_child_that_ends_in_time_passes_the_timeout() {
+  (outcome, _, _) = play(Lib.timeout("limit", 5, Lib.action("go", || walk("go", 2))))
+  assert outcome == Succeeded
+}
+
+@test
+fn nodes_with_the_same_name_are_apart() {
+  (_, _, seen) = play(
+    Lib.sequence("s", [Lib.action("a", || walk("a", 1)), Lib.action("a", || walk("a", 1))]),
+  )
+  first = List.get(seen, 0) |> Option.or(Lib.unstarted())
+  assert Lib.status(first, "0/0") == Running
+  assert Lib.status(first, "0/1") == Idle
+}
+
+@test
+fn a_tree_can_be_drawn_before_it_runs() {
+  tree = Lib.guard(
+    "g",
+    || True,
+    Lib.sequence("s", [Lib.condition("c", || True), Lib.action("a", || ())]),
+  )
+  assert Lib.render(tree, Lib.unstarted()) == "· g? [Guard]\n  · s [Sequence]\n    · c?\n    · a"
+}
+
+# The failure of a guard crosses three tasks before it halts `x`.
+@test
+fn a_deep_failure_halts_a_sibling_before_it_moves() {
+  (_, log, seen) = play(
+    Lib.fallback(
+      "root",
+      [
+        Lib.parallel(
+          "both",
+          [
+            Lib.action("x", || walk("x", 9)),
+            Lib.guard(
+              "a",
+              || True,
+              Lib.parallel(
+                "inner",
+                [
+                  Lib.guard(
+                    "b",
+                    || True,
+                    Lib.guard("c", || times("x") < 2, Lib.action("y", || walk("y", 9))),
+                  ),
+                  Lib.action("z", || walk("z", 9)),
+                ],
+              ),
+            ),
+          ],
+        ),
+        Lib.action("rest", || walk("rest", 1)),
+      ],
+    ),
+  )
+  assert times_in(log, "x") == 2
+  assert times_in(log, "y") == 2
+  assert times_in(log, "z") == 2
+  assert Lib.status(last(seen), "0/0/0") == Halted
+}
+
+# Two guards of one parallel fail in the same tick; only the first failure is delivered.
+@test
+fn two_guards_may_fail_in_one_tick() {
+  (outcome, log, _) = play(
+    Lib.fallback(
+      "root",
+      [
+        Lib.parallel(
+          "both",
+          [
+            Lib.guard("a", || times("x") < 2, Lib.action("x", || walk("x", 9))),
+            Lib.guard("b", || times("x") < 2, Lib.action("y", || walk("y", 9))),
+          ],
+        ),
+        Lib.action("rest", || walk("rest", 2)),
+      ],
+    ),
+  )
+  assert outcome == Succeeded
+  assert log == "x y | x y | rest | rest | |"
+}
+
+fn times_in(log: String, entry: String) -> Int {
+  String.split(log, " ") |> List.filter(|e| e == entry) |> List.length
+}
+
+# Fails in its first `failures` runs.
+fn flaky(name: String, failures: Int) -> () fails Failed uses { State[Log], Ticker } {
+  walk(name, 1)
+  if times(name) <= failures { fail Failed(reason: "#{name} failed") } else { () }
+}
+
+@test
+fn retry_runs_again_until_success() {
+  (outcome, log, _) = play(Lib.retry("again", 3, Lib.action("grab", || flaky("grab", 2))))
+  assert outcome == Succeeded
+  # The failure is seen in the tick after a run, and the next run starts one tick later.
+  assert log == "grab | | grab | | grab | |"
+}
+
+@test
+fn retry_gives_up_with_the_last_failure() {
+  (outcome, log, _) = play(Lib.retry("again", 2, Lib.action("grab", || flaky("grab", 9))))
+  assert outcome == Stopped(reason: "grab failed")
+  assert times_in(log, "grab") == 2
+}
+
+@test
+fn retry_runs_at_least_once() {
+  (outcome, log, _) = play(Lib.retry("again", 0, Lib.action("grab", || flaky("grab", 0))))
+  assert outcome == Succeeded
+  assert times_in(log, "grab") == 1
+}
+
+@test
+fn retry_shows_the_nodes_below_as_idle_again() {
+  (_, _, seen) = play(
+    Lib.sequence(
+      "root",
+      [
+        Lib.action("before", || walk("before", 1)),
+        Lib.retry(
+          "again",
+          2,
+          Lib.sequence(
+            "s",
+            [Lib.action("reach", || walk("reach", 1)), Lib.action("grab", || flaky("grab", 1))],
+          ),
+        ),
+      ],
+    ),
+  )
+  row = |i| {
+    s = List.get(seen, i) |> Option.or(Lib.unstarted())
+    (Lib.status(s, "0/0"), Lib.status(s, "0/1/0/0"), Lib.status(s, "0/1/0/1"))
+  }
+  assert row(0) == (Running, Idle, Idle)
+  assert row(1) == (Success, Running, Idle)
+  assert row(2) == (Success, Success, Running)
+  # The failure stays visible for one tick.
+  assert row(3) == (Success, Success, Failure)
+  # The second attempt: only the nodes below Retry are reset.
+  assert row(4) == (Success, Running, Idle)
+}
+
+@test
+fn a_retry_that_waits_is_halted_by_a_guard() {
+  (outcome, log, seen) = play(
+    Lib.fallback(
+      "root",
+      [
+        Lib.guard(
+          "g",
+          || times("|") < 2,
+          Lib.retry("again", 99, Lib.action("grab", || flaky("grab", 99))),
+        ),
+        Lib.action("rest", || walk("rest", 1)),
+      ],
+    ),
+  )
+  assert outcome == Succeeded
+  assert log == "grab | | rest | |"
+  assert Lib.status(last(seen), "0/0/0") == Halted
+}
+
+@test
+fn a_condition_that_stays_false_is_tried_once_per_tick() {
+  (outcome, log, _) = play(
+    Lib.retry(
+      "again",
+      4,
+      Lib.condition("no", || {
+        note("check")
+        False
+      }),
+    ),
+  )
+  assert outcome == Stopped(reason: "no is false")
+  assert log == "check | check | check | check |"
+}
