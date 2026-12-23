@@ -142,7 +142,7 @@ cd viewer && BTEMEL_RUN=$PWD/../examples/live/run emela run  # http://127.0.0.1:
 ```
 
 A new run into the same folder replaces the old one. The server listens on this machine only; to look
-at a robot, use `ssh -L 8080:localhost:8080 robot`. There is no password, so think before you set
+at a robot, use `ssh -L 8080:127.0.0.1:8080 robot`. There is no password, so think before you set
 `HOST`.
 
 With `Live.operate` in place of `Live.run`, the viewer can also pause the ticks, make one tick, and

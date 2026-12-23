@@ -309,7 +309,8 @@ function drawValue(c, key, from, to, px, top, row, ink) {
     while (j < vs.length && vs[j] === vs[i]) j++;
     if (vs[i] !== undefined) {
       const x = i * px, wide = (j - i) * px;
-      c.fillStyle = ink.value; c.fillRect(x, top + 5, 2, row - 10);
+      const tall = wide > 20 ? row - 10 : 6;   // what changes all the time is not worth a bar
+      c.fillStyle = ink.value; c.fillRect(x, top + (row - tall) / 2, wide > 20 ? 2 : 1, tall);
       if (wide > 20) { c.save(); c.beginPath(); c.rect(x, top, wide - 4, row); c.clip(); c.fillText(vs[i], x + 7, top + row / 2); c.restore(); }
     }
     i = j;

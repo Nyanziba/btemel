@@ -50,7 +50,7 @@ pub type Head(run: String, period: Int, operated: Bool, nodes: List[Shown])
   derive Eq, Show, Encode, Decode
 
 ## `outcome` is empty while the tree runs. `obeyed` counts the commands that have been read. `values`
-## are those after the last command.
+## are the newest ones while the tree is paused.
 pub type Status(paused: Bool, obeyed: Int, outcome: String, values: List[Value])
   derive Eq, Show, Encode, Decode
 
@@ -91,7 +91,7 @@ pub fn operate[R, S](
 }
 
 # `lines` of the file `chunk` are written. `well` is False after a tick was lost.
-type Pen(chunk: Int, lines: Int, well: Bool, paused: Bool, obeyed: Int)
+type Pen(chunk: Int, lines: Int, well: Bool, paused: Bool, obeyed: Int, told: List[Value])
 
 fn kept[R, S](
   tree: Node[Step[{ Ticker, R }]],
@@ -118,15 +118,18 @@ fn kept[R, S](
     "#{folder}/tree.json",
     Json.encode(Head(run: id, period:, operated:, nodes: nodes(tree, "0"))),
   )
-  (outcome, pen) = State.run(Pen(chunk: 0, lines: 0, well: True, paused: False, obeyed: 0), || {
-    Record.keep(tree, period, values, |line, last| {
-      put(folder, line)
-      set match {
-        Some(f) where !last -> obey(folder, id, values, f)
-        _                   -> ()
-      }
-    })
-  })
+  (outcome, pen) = State.run(
+    Pen(chunk: 0, lines: 0, well: True, paused: False, obeyed: 0, told: []),
+    || {
+      Record.keep(tree, period, values, |line, last| {
+        put(folder, line)
+        set match {
+          Some(f) where !last -> obey(folder, id, values, f)
+          _                   -> ()
+        }
+      })
+    },
+  )
   tell(
     folder,
     Status(
@@ -224,17 +227,16 @@ fn obey[S](
       _ -> stepped
     }
   })
-  if List.length(fresh) > 0 {
-    now = pen.get()
-    tell(
-      folder,
-      Status(
-        paused: now.paused,
-        obeyed: now.obeyed,
-        outcome: "",
-        values: List.map(values(), |(name, value)| Value(name:, value:)),
-      ),
-    )
+  # What does not wait for ticks goes on while the tree is paused, and the viewer should show it.
+  now = pen.get()
+  seen = if now.paused || List.length(fresh) > 0 {
+    List.map(values(), |(name, value)| Value(name:, value:))
+  } else {
+    now.told
+  }
+  if List.length(fresh) > 0 || seen != now.told {
+    pen.update(|p| Pen(told: seen, ..p))
+    tell(folder, Status(paused: now.paused, obeyed: now.obeyed, outcome: "", values: seen))
   } else {
     ()
   }

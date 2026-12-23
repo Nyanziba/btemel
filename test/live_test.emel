@@ -256,3 +256,55 @@ fn commands_for_another_run_and_broken_lines_are_left_out() {
   )
   assert (outcome, robot.moves) == (Succeeded, 5)
 }
+
+# An action that does not wait for ticks.
+fn coast() -> () uses { Clock, State[Robot] } {
+  clock <- Clock
+  robot <- State[Robot]
+  clock.sleep(20)
+  robot.update(|r| Robot(moves: r.moves + 1, ..r))
+  if robot.get().moves == 10 { () } else { coast() }
+}
+
+@test
+fn what_goes_on_in_a_pause_is_told() {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  (((told, _), _), _) = State.run(
+    start,
+    || with TestClock {
+      State.run(
+        TestFiles(files: [], directories: []),
+        || with TestFileSystem {
+          State.run(Robot(battery: "9", moves: 0), || {
+            (told, _) = Task.both(
+              || {
+                write([(15, "pause", "")], "0")
+                clock <- Clock
+                clock.sleep(160)
+                fs <- FileSystem
+                told: Status = Json.decode(fs.read_text("run/state.json")) escape {
+                  _ -> panic("no state")
+                }
+                write([(200, "resume", "")], "0")
+                told
+              },
+              || quiet(|| {
+                Live.operate(Lib.action("coast", coast), 10, "run", values, set) escape {
+                  _ -> panic("cannot write")
+                }
+              }),
+            )
+            told
+          })
+        },
+      )
+    },
+  )
+  moves = List.filter(told.values, |v| v.name == "moves") |> List.map(
+    |v| Int.parse(v.value) escape {
+      ParseError(..) -> 0
+    },
+  )
+  assert told.paused
+  assert moves == [8]
+}
