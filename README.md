@@ -14,6 +14,10 @@ Bt.fallback("root", [
 ])
 ```
 
+```bash
+emela pome add github.com/Nyanziba/btemel@v0.1.0
+```
+
 | Node | Ends with |
 |---|---|
 | `action(name, run)` | success when `run` returns, failure when it fails with `Failed(reason:)` |
