@@ -1,0 +1,24 @@
+<root BTCPP_format="4" main_tree_to_execute="Main">
+
+  <!-- A turtle that visits corners and goes home to charge when the battery is low. -->
+  <BehaviorTree ID="Main">
+    <RetryUntilSuccessful name="keep going" num_attempts="20">
+      <Sequence name="patrol">
+        <Fallback name="ready">
+          <BatteryAbove name="charged?" min="60" battery="{battery}"/>
+          <Sequence name="recharge">
+            <DriveTo name="go home" goal="5;5" x="{x}" y="{y}" battery="{battery}"/>
+            <Charge battery="{battery}"/>
+          </Sequence>
+        </Fallback>
+        <NextCorner goal="{goal}"/>
+        <ReactiveSequence>
+          <BatteryAbove name="enough" min="25" battery="{battery}"/>
+          <DriveTo name="visit corner" goal="{goal}" x="{x}" y="{y}" battery="{battery}"/>
+        </ReactiveSequence>
+        <Finished goal="{goal}"/>
+      </Sequence>
+    </RetryUntilSuccessful>
+  </BehaviorTree>
+
+</root>

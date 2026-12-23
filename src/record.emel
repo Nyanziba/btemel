@@ -63,20 +63,36 @@ pub fn run[R, S](
   values: fn() -> List[(String, String)] fails {} uses { S },
   save: fn(String) -> () fails {} uses { S },
 ) -> Outcome uses { Async, Clock, R, S } {
+  keep(tree, period, values, |line, _| save(line))
+}
+
+## `run` that also tells `save` whether this is the last tick: the tree has ended.
+pub fn keep[R, S](
+  tree: Node[Step[{ Ticker, R }]],
+  period: Int,
+  values: fn() -> List[(String, String)] fails {} uses { S },
+  save: fn(String, Bool) -> () fails {} uses { S },
+) -> Outcome uses { Async, Clock, R, S } {
   (outcome, _) = State.run(Answers(all: [], started: 0), || {
     Lib.run(heard(tree, "0"), period, |s| {
       answers <- State[Answers]
+      # Before `save`, which may take a while: what ends meanwhile belongs to the next tick.
+      now = answers.get().all
+      answers.set(Answers(all: [], started: 0))
       save(
         Json.encode(
           Tick(
             tick: s.tick,
-            answers: answers.get().all,
+            answers: now,
             marks: marks_of(s),
             values: List.map(values(), |(name, value)| Value(name:, value:)),
           ),
         ),
+        List.any(
+          Lib.statuses(s),
+          |(path, status)| path == "0" && (status == Success || status == Failure),
+        ),
       )
-      answers.set(Answers(all: [], started: 0))
     })
   })
   outcome

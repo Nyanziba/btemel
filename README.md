@@ -130,6 +130,25 @@ branches of a Parallel end in the same tick, their order cannot always be repeat
 replay has another outcome or another state of a node, and `differs` gives a tick though the tree is
 the same.
 
+## The viewer
+
+`Live.run(tree, period, folder, values)` is `Record.run` into a folder. The viewer shows that folder
+in a browser, while the tree runs and after: the state of every node and every value on one time
+axis. It is another process that only reads the files, so it cannot slow the tree down or stop it.
+
+```sh
+cd examples/live && emela run                                # a simulated turtle, about a minute
+cd viewer && BTEMEL_RUN=$PWD/../examples/live/run emela run  # http://127.0.0.1:8080
+```
+
+A new run into the same folder replaces the old one. The server listens on this machine only; to look
+at a robot, use `ssh -L 8080:localhost:8080 robot`. There is no password, so think before you set
+`HOST`.
+
+With `Live.operate` in place of `Live.run`, the viewer can also pause the ticks, make one tick, and
+change values. **Use it for simulations only**: while the ticks are paused no guard is checked, and a
+motor keeps its last speed.
+
 ## A tick
 
 1. The guards and timeouts are checked, and the branches they end are halted. Nothing starts yet.

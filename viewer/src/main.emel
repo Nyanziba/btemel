@@ -1,0 +1,176 @@
+# Shows a run that `Bt.Live` keeps in a folder. It only reads the folder, except for commands.jsonl.
+# Every request is a launch of its own, so nothing is kept here.
+import Bt.Live.{Command, Head}
+import Std.Dynamic.{DecodeError}
+import Std.Env.{Env}
+import Std.FileSystem.{FileSystem}
+import Std.Http
+import Std.Http.Request
+import Std.Http.Request.{Get, Post, Request}
+import Std.Http.Response
+import Std.Http.Response.{Response}
+import Std.Json
+import Std.Json.{SyntaxError}
+import Std.Process.{Process}
+
+@entry(Http.serve)
+pub fn app(request: Request) -> Response {
+  with Process {
+    env <- Env
+    folder = env.get("BTEMEL_RUN") match {
+      Some(path) -> path
+      None       -> "run"
+    }
+    answer(request, folder)
+  }
+}
+
+pub fn answer(request: Request, folder: String) -> Response uses { FileSystem } {
+  (request.method, Request.path(request)) match {
+    (Get, "/")             -> page()
+    (Get, "/api/run") -> read("#{folder}/tree.json") match {
+      Some(text) -> json(200, text)
+      None       -> problem(404, "there is no run in #{folder}")
+    }
+    (Get, "/api/ticks")    -> ticks(folder, number(request, "chunk"), number(request, "skip"))
+    (Post, "/api/command") -> command(request, folder)
+    _                      -> problem(404, "not found")
+  }
+}
+
+fn page() -> Response uses { FileSystem } {
+  read("page.html") match {
+    Some(text) -> Response.new(200, text)
+      |> Response.add_header("content-type", "text/html; charset=utf-8")
+      |> Response.add_header("cache-control", "no-store")
+    None -> problem(500, "page.html is not in the current folder")
+  }
+}
+
+# The lines of one file after the first `skip`. The first line of the answer tells of the run.
+fn ticks(folder: String, chunk: Int, skip: Int) -> Response uses { FileSystem } {
+  fs <- FileSystem
+  head(folder) match {
+    None -> problem(404, "there is no run in #{folder}")
+    Some(h) -> {
+      # Before the lines: when it says that the run has ended, all the lines are there.
+      state = read("#{folder}/state.json") match {
+        Some(text) where is_json(text) -> text
+        _                              -> "null"
+      }
+      more = fs.exists("#{folder}/ticks-#{chunk + 1}.jsonl")
+      text = read("#{folder}/ticks-#{chunk}.jsonl") match {
+        Some(t) -> t
+        None    -> ""
+      }
+      lines = String.split(text, "\n")
+      # What follows the last newline is still being written.
+      whole = List.take(lines, List.length(lines) - 1) |> List.drop(skip)
+      first = "{\"run\":#{Json.encode(h.run)},\"more\":#{Json.encode(more)},\"state\":#{state}}"
+      Response.new(200, String.join([first, ..whole], "\n"))
+        |> Response.add_header("content-type", "application/x-ndjson")
+        |> Response.add_header("cache-control", "no-store")
+    }
+  }
+}
+
+# The program decides whether it obeys: see `Live.operate`.
+fn command(request: Request, folder: String) -> Response uses { FileSystem } {
+  if !from_the_page(request) {
+    problem(403, "commands come from the viewer's own page only")
+  } else {
+    c: Command = Json.decode(request.body)
+    head(folder) match {
+      Some(h) where h.operated && h.run == c.run -> {
+        fs <- FileSystem
+        fs.append_text("#{folder}/commands.jsonl", "#{Json.encode(c)}\n")
+        json(202, "{}")
+      }
+      Some(h) where h.run == c.run -> problem(403, "this program does not take commands")
+      _                            -> problem(409, "this run is over")
+    }
+  } escape {
+    DecodeError(..) -> problem(400, "not a command")
+    SyntaxError(..) -> problem(400, "not a command")
+    _               -> problem(500, "cannot write to #{folder}")
+  }
+}
+
+# Another site that is open in the same browser must not move the robot. It cannot add this header
+# without asking first, and when a name of its own leads here, the url has that name and no address.
+fn from_the_page(request: Request) -> Bool {
+  host = String.split(request.url, "/") match {
+    [_, _, h, ..] -> h
+    _             -> ""
+  }
+  name = String.split(host, ":") match {
+    [n, ..] -> n
+    []      -> ""
+  }
+  known = (
+    name == "localhost"
+      || List.all(String.split(name, "."), is_number)
+      || String.starts_with(host, "[")
+  )
+  Request.header(request, "x-btemel") == Some("1") && known
+}
+
+fn is_number(s: String) -> Bool {
+  {
+    _ = Int.parse(s)
+    True
+  } escape {
+    ParseError(..) -> False
+  }
+}
+
+# False while the file is being written.
+fn is_json(text: String) -> Bool {
+  {
+    _ = Json.parse(text)
+    True
+  } escape {
+    SyntaxError(..) -> False
+  }
+}
+
+fn head(folder: String) -> Option[Head] uses { FileSystem } {
+  read("#{folder}/tree.json") match {
+    None -> None
+    Some(text) -> {
+      h: Head = Json.decode(text)
+      Some(h)
+    } escape {
+      _ -> None
+    }
+  }
+}
+
+fn read(path: String) -> Option[String] uses { FileSystem } {
+  fs <- FileSystem
+  {
+    Some(fs.read_text(path))
+  } escape {
+    _ -> None
+  }
+}
+
+# A number of the query, 0 if it is missing or not one.
+fn number(request: Request, name: String) -> Int {
+  List.filter(Request.query(request), |(k, _)| k == name) match {
+    [(_, v), ..] -> Int.max(0, Int.parse(v)) escape {
+      ParseError(..) -> 0
+    }
+    [] -> 0
+  }
+}
+
+fn json(status: Int, text: String) -> Response {
+  Response.new(status, text)
+    |> Response.add_header("content-type", "application/json")
+    |> Response.add_header("cache-control", "no-store")
+}
+
+fn problem(status: Int, title: String) -> Response {
+  json(status, "{\"title\":#{Json.encode(title)}}")
+}

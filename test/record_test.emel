@@ -239,3 +239,41 @@ fn what_had_started_is_kept() {
   (_, text) = record(tree, 1)
   assert Record.differs(tree, read(text)) == None
 }
+
+# Writing takes time. What ends meanwhile belongs to the next tick.
+@test
+fn nothing_is_lost_while_a_tick_is_saved() {
+  tree = Lib.sequence(
+    "s",
+    [
+      Lib.action("first", || {
+        clock <- Clock
+        clock.sleep(13)
+      }),
+      Lib.action("last", || {
+        clock <- Clock
+        clock.sleep(20)
+      }),
+    ],
+  )
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  ((outcome, file), _) = State.run(
+    start,
+    || with TestClock {
+      State.run(
+        File(lines: []),
+        || Record.run(tree, 10, || [], |line| {
+          clock <- Clock
+          clock.sleep(5)
+          file <- State[File]
+          file.update(|f| File(lines: List.append(f.lines, [line])))
+        }),
+      )
+    },
+  )
+  ticks = read(List.join(file.lines, "\n"))
+  assert outcome == Lib.Succeeded
+  assert List.flat_map(ticks, |t| List.map(t.answers, |a| a.path)) == ["0/0", "0/1"]
+  assert Record.differs(tree, ticks) == None
+  assert Record.replay(tree, ticks).outcome == Some(Lib.Succeeded)
+}

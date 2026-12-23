@@ -1,0 +1,78 @@
+import Bt.Live.{Command, Head}
+import Main
+import Std.FileSystem.{TestFileSystem, TestFiles}
+import Std.Http.Request
+import Std.Http.Request.{Get, Method, Post, Request}
+import Std.Http.Response.{Response}
+import Std.Json
+import Std.State.{State}
+
+fn ask(files: List[(String, String)], request: Request) -> (Response, List[(String, String)]) {
+  (response, after) = State.run(
+    TestFiles(files:, directories: []),
+    || with TestFileSystem {
+      Main.answer(request, "r")
+    },
+  )
+  (response, after.files)
+}
+
+fn folder(operated: Bool) -> List[(String, String)] {
+  [
+    ("r/commands.jsonl", ""),
+    ("r/state.json", "{\"paused\":false}"),
+    ("r/ticks-0.jsonl", "a\nb\nc\nhalf"),
+    ("r/ticks-1.jsonl", "d\n"),
+    ("r/tree.json", Json.encode(Head(run: "7", period: 10, operated:, nodes: []))),
+  ]
+}
+
+fn get(url: String) -> (Int, String) {
+  (response, _) = ask(folder(False), Request.new(Get, url))
+  (response.status, response.body)
+}
+
+fn send(run: String, host: String, headers: List[(String, String)]) -> Request {
+  Request(
+    method: Post,
+    url: "http://#{host}/api/command",
+    headers:,
+    body: Json.encode(Command(run:, ask: "pause", key: "", value: "")),
+  )
+}
+
+@test
+fn the_lines_that_are_whole() {
+  assert get("http://localhost/api/ticks?chunk=0&skip=1")
+    == (200, "{\"run\":\"7\",\"more\":true,\"state\":{\"paused\":false}}\nb\nc")
+  assert get("http://localhost/api/ticks?chunk=1&skip=1")
+    == (200, "{\"run\":\"7\",\"more\":false,\"state\":{\"paused\":false}}")
+  assert get("http://localhost/api/ticks?chunk=../x&skip=-3") == get("http://localhost/api/ticks")
+}
+
+@test
+fn no_run() {
+  (response, _) = ask([], Request.new(Get, "http://localhost/api/run"))
+  assert response.status == 404
+  (other, _) = ask([], Request.new(Get, "http://localhost/api/ticks"))
+  assert other.status == 404
+}
+
+@test
+fn who_may_command() {
+  page = [("x-btemel", "1")]
+  status = |operated, request| {
+    (response, files) = ask(folder(operated), request)
+    written = List.any(files, |(n, t)| n == "r/commands.jsonl" && t != "")
+    (response.status, written)
+  }
+  assert status(True, send("7", "localhost:8080", page)) == (202, True)
+  assert status(True, send("7", "192.168.0.4:8080", page)) == (202, True)
+  assert status(True, send("7", "[::1]:8080", page)) == (202, True)
+  assert status(False, send("7", "localhost:8080", page)) == (403, False)
+  assert status(True, send("6", "localhost:8080", page)) == (409, False)
+  assert status(True, send("7", "localhost:8080", [])) == (403, False)
+  assert status(True, send("7", "evil.example:8080", page)) == (403, False)
+  assert status(True, send("7", "", page)) == (403, False)
+  assert status(True, Request(body: "{}", ..send("7", "localhost:8080", page))) == (400, False)
+}

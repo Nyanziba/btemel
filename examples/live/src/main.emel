@@ -1,0 +1,143 @@
+# A simulated turtle, kept in the folder `run` for the viewer. The viewer may also pause it and change
+# its values. See ../../viewer.
+import Bt.{Failed, Outcome, Step, Ticker}
+import Bt.Blackboard
+import Bt.Blackboard.{BadValue, Board, Kind, Slot}
+import Bt.Live
+import Bt.Xml
+import Bt.Xml.{Invalid, Leaf, Test}
+import Std.Clock.{Clock}
+import Std.Console.{Console}
+import Std.FileSystem.{
+  FileAccessDenied,
+  FileNotFound,
+  FileSystem,
+  FileSystemFailure,
+  InvalidText,
+  IsADirectory,
+  NotADirectory,
+}
+import Std.Process.{Process}
+
+type Point(x: Float, y: Float) derive Eq
+
+fn point() -> Kind[Point] {
+  Kind(
+    name: "point",
+    parse: |s| String.split(s, ";") match {
+      [x, y] -> Point(x: Float.parse(x), y: Float.parse(y)) escape {
+        ParseError(..) -> fail BadValue(reason: "not a point: #{s}")
+      }
+      _ -> fail BadValue(reason: "not a point: #{s}")
+    },
+    show: |p| "#{p.x};#{p.y}",
+  )
+}
+
+type Body(x: Slot[Float], y: Slot[Float], battery: Slot[Float])
+
+# A step of at most 0.05 to each side in a tick.
+fn drive(goal: Point, body: Body) -> () fails Failed uses { Board, Ticker } {
+  dx = goal.x - body.x.read()
+  dy = goal.y - body.y.read()
+  far = Float.max(Float.abs(dx), Float.abs(dy))
+  if far < 0.02 {
+    ()
+  } else {
+    ticker <- Ticker
+    part = Float.min(1.0, 0.05 / far)
+    body.x.write(round(body.x.read() + dx * part))
+    body.y.write(round(body.y.read() + dy * part))
+    body.battery.write(round(body.battery.read() - 0.1))
+    ticker.next()
+    drive(goal, body)
+  }
+}
+
+fn charge(battery: Slot[Float]) -> () fails Failed uses { Board, Ticker } {
+  if battery.read() >= 100.0 {
+    ()
+  } else {
+    ticker <- Ticker
+    battery.write(Float.min(100.0, battery.read() + 0.6))
+    ticker.next()
+    charge(battery)
+  }
+}
+
+fn round(v: Float) -> Float {
+  Float.from_int(Float.round(v * 100.0)) / 100.0
+}
+
+fn corners() -> List[Point] {
+  [Point(x: 2.0, y: 2.0), Point(x: 9.0, y: 2.0), Point(x: 9.0, y: 9.0), Point(x: 2.0, y: 9.0)]
+}
+
+fn leaves() -> List[Leaf[{ Board, Ticker }]] {
+  [
+    Xml.condition("BatteryAbove", |ports| {
+      min = Xml.float(ports, "min")
+      battery = Xml.input(ports, "battery", Blackboard.float())
+      Test(check: || battery.read() > min)
+    }),
+    Xml.action("DriveTo", |ports| {
+      goal = Xml.input(ports, "goal", point())
+      body = Body(
+        x: Xml.output(ports, "x", Blackboard.float()),
+        y: Xml.output(ports, "y", Blackboard.float()),
+        battery: Xml.output(ports, "battery", Blackboard.float()),
+      )
+      Step(run: || drive(goal.read(), body))
+    }),
+    Xml.action("Charge", |ports| {
+      battery = Xml.output(ports, "battery", Blackboard.float())
+      Step(run: || charge(battery))
+    }),
+    Xml.action("NextCorner", |ports| {
+      goal = Xml.output(ports, "goal", point())
+      Step(run: || {
+        board <- Board
+        now = board.get("goal")
+        show = point().show
+        turns = List.zip(corners(), List.drop(corners(), 1))
+        List.filter(turns, |(from, _)| Some(show(from)) == now) match {
+          [(_, to), ..] -> goal.write(to)
+          []            -> goal.write(Point(x: 2.0, y: 2.0))
+        }
+      })
+    }),
+    # Fails until the last corner, so that the patrol goes on.
+    Xml.action("Finished", |ports| {
+      goal = Xml.input(ports, "goal", point())
+      Step(
+        run: || if goal.read() == Point(x: 2.0, y: 9.0) {
+          ()
+        } else {
+          fail Failed(reason: "more corners to visit")
+        },
+      )
+    }),
+  ]
+}
+
+fn main() {
+  with Process {
+    console <- Console
+    fs <- FileSystem
+    {
+      given = [("battery", "70.0"), ("x", "5.0"), ("y", "5.0")]
+      tree = Xml.load(fs.read_text("tree.xml"), leaves(), 100, List.map(given, |(k, _)| k))
+      (outcome, _) = Blackboard.run(given, || {
+        board <- Board
+        Live.operate(tree, 100, "run", || board.all(), |key, value| board.set(key, value))
+      })
+      console.print_line("#{outcome}")
+    } escape {
+      Invalid(problems:) -> List.each(
+        problems,
+        |p| console.print_line("line #{p.line}: #{p.reason}"),
+      )
+      _ -> console.print_line("cannot use the folder run")
+    }
+  }
+}

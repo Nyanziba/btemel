@@ -1,0 +1,258 @@
+import Lib.{Failed, Node, Outcome, Step, Stopped, Succeeded, Ticker}
+import Live.{CHUNK, Command, Head, Status}
+import Record.{Tick, Value}
+import Std.Clock.{Clock, TestClock}
+import Std.Console.{Console, TestConsole}
+import Std.FileSystem.{
+  FileAccessDenied,
+  FileNotFound,
+  FileSystem,
+  FileSystemFailure,
+  IsADirectory,
+  NotADirectory,
+  TestFileSystem,
+  TestFiles,
+}
+import Std.Instant.{Instant}
+import Std.Json
+import Std.State.{State}
+import Std.Task
+
+type Robot(battery: String, moves: Int)
+
+# Goes `n` steps while there is battery.
+fn tree(n: Int) -> Node[Step[{ State[Robot], Ticker }]] {
+  Lib.sequence(
+    "trip",
+    [
+      Lib.guard(
+        "charged",
+        || {
+          robot <- State[Robot]
+          robot.get().battery != "0"
+        },
+        Lib.action("go", || walk(n)),
+      ),
+      Lib.action("rest", || ()),
+    ],
+  )
+}
+
+fn walk(n: Int) -> () uses { State[Robot], Ticker } {
+  if n == 0 {
+    ()
+  } else {
+    robot <- State[Robot]
+    ticker <- Ticker
+    robot.update(|r| Robot(moves: r.moves + 1, ..r))
+    ticker.next()
+    walk(n - 1)
+  }
+}
+
+fn values() -> List[(String, String)] uses { State[Robot] } {
+  robot <- State[Robot]
+  [("battery", robot.get().battery), ("moves", "#{robot.get().moves}")]
+}
+
+fn set(key: String, value: String) -> () uses { State[Robot] } {
+  robot <- State[Robot]
+  if key == "battery" { robot.update(|r| Robot(battery: value, ..r)) } else { () }
+}
+
+# Runs the tree every 10 ms while each command is written at its time.
+fn play(
+  n: Int,
+  operated: Bool,
+  old: List[(String, String)],
+  commands: List[(Int, String, String)],
+) -> (Outcome, List[(String, String)], Robot) uses { Async } {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  (((outcome, robot), files), _) = State.run(
+    start,
+    || with TestClock {
+      State.run(
+        TestFiles(files: old, directories: []),
+        || with TestFileSystem {
+          State.run(Robot(battery: "9", moves: 0), || {
+            (_, outcome) = Task.both(
+              || write(commands, "0"),
+              || quiet(|| {
+                (if operated {
+                  Live.operate(tree(n), 10, "run", values, set)
+                } else {
+                  Live.run(tree(n), 10, "run", values)
+                }) escape {
+                  FileAccessDenied(path:)      -> panic(path)
+                  FileNotFound(path:)          -> panic(path)
+                  FileSystemFailure(path:, ..) -> panic(path)
+                  IsADirectory(path:)          -> panic(path)
+                  NotADirectory(path:)         -> panic(path)
+                }
+              }),
+            )
+            outcome
+          })
+        },
+      )
+    },
+  )
+  (outcome, files.files, robot)
+}
+
+# Runs `f` without printing.
+fn quiet[A, E, R](f: fn() -> A fails E uses { Console, R }) -> A fails E uses { R } {
+  (a, _) = State.run([], || with TestConsole { f() })
+  a
+}
+
+fn write(commands: List[(Int, String, String)], run: String) -> () uses { Clock, FileSystem } {
+  clock <- Clock
+  fs <- FileSystem
+  List.each(commands, |(wait, ask, value)| {
+    clock.sleep(wait)
+    line = Json.encode(Command(run:, ask:, key: "battery", value:))
+    fs.append_text("run/commands.jsonl", "#{line}\n") escape {
+      _ -> panic("no file")
+    }
+  })
+}
+
+fn file(files: List[(String, String)], name: String) -> String {
+  List.filter(files, |(n, _)| n == "run/#{name}") match {
+    [(_, text), ..] -> text
+    []              -> ""
+  }
+}
+
+fn ticks(files: List[(String, String)]) -> List[Tick] {
+  (got, _) = State.run(
+    TestFiles(files:, directories: []),
+    || with TestFileSystem {
+      Live.read("run") escape {
+        _ -> panic("cannot read")
+      }
+    },
+  )
+  got
+}
+
+fn status(files: List[(String, String)]) -> Status {
+  Json.decode(file(files, "state.json")) escape {
+    _ -> panic("no state")
+  }
+}
+
+@test
+fn a_run_is_kept_in_a_folder() {
+  old = [("run/ticks-0.jsonl", "old"), ("run/ticks-7.jsonl", "old"), ("run/notes.txt", "mine")]
+  (outcome, files, _) = play(250, False, old, [])
+  assert outcome == Succeeded
+  assert List.map(files, |(n, _)| n)
+    == [
+      "run/commands.jsonl",
+      "run/notes.txt",
+      "run/state.json",
+      "run/ticks-0.jsonl",
+      "run/ticks-1.jsonl",
+      "run/ticks-2.jsonl",
+      "run/tree.json",
+    ]
+  assert List.length(String.split(file(files, "ticks-1.jsonl"), "\n")) == CHUNK + 1
+  assert List.map(ticks(files), |t| t.tick) == List.range(0, 251)
+  assert Record.replay(tree(250), ticks(files)).outcome == Some(Succeeded)
+  assert status(files) == Status(paused: False, obeyed: 0, outcome: "Succeeded", values: [])
+}
+
+@test
+fn the_nodes_are_told_with_their_places() {
+  (_, files, _) = play(1, False, [], [])
+  head: Head = Json.decode(file(files, "tree.json")) escape {
+    _ -> panic("no head")
+  }
+  assert (head.run, head.period, head.operated) == ("0", 10, False)
+  assert List.map(head.nodes, |n| "#{n.path} #{n.kind} #{n.name}")
+    == ["0 Sequence trip", "0/0 Guard charged", "0/0/0 Action go", "0/1 Action rest"]
+}
+
+@test
+fn a_pause_stops_the_ticks() {
+  # The ticks end at 10, 20, 30, ... A pause from 25 to about 525 costs no ticks.
+  (outcome, files, robot) = play(5, True, [], [(25, "pause", ""), (500, "resume", "")])
+  assert outcome == Succeeded
+  assert robot.moves == 5
+  assert List.length(ticks(files)) == 6
+  assert status(files).obeyed == 2
+}
+
+@test
+fn one_tick_at_a_time() {
+  # It never resumes: every step is asked for.
+  (outcome, files, robot) = play(
+    3,
+    True,
+    [],
+    [(15, "pause", ""), (200, "step", ""), (200, "step", "")],
+  )
+  assert outcome == Succeeded
+  assert robot.moves == 3
+  assert List.length(ticks(files)) == 4
+}
+
+@test
+fn a_value_that_is_set_is_seen_by_the_next_tick() {
+  (outcome, files, robot) = play(
+    50,
+    True,
+    [],
+    [(15, "pause", ""), (200, "set", "0"), (200, "resume", "")],
+  )
+  assert outcome == Stopped(reason: "charged is false")
+  assert robot.moves == 2
+  assert List.length(ticks(files)) == 3
+}
+
+@test
+fn only_operate_obeys() {
+  (outcome, files, robot) = play(5, False, [], [(15, "set", "0"), (5, "pause", "")])
+  assert outcome == Succeeded
+  assert robot.moves == 5
+  assert status(files).obeyed == 0
+}
+
+@test
+fn commands_for_another_run_and_broken_lines_are_left_out() {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  (((outcome, robot), _), _) = State.run(
+    start,
+    || with TestClock {
+      State.run(
+        TestFiles(files: [], directories: []),
+        || with TestFileSystem {
+          State.run(Robot(battery: "9", moves: 0), || {
+            (_, outcome) = Task.both(
+              || {
+                clock <- Clock
+                fs <- FileSystem
+                write([(15, "set", "0")], "older")
+                fs.append_text(
+                  "run/commands.jsonl",
+                  "nonsense\n{\"run\":\"0\",\"ask\":\"pau",
+                ) escape {
+                  _ -> panic("no file")
+                }
+              },
+              || quiet(|| {
+                Live.operate(tree(5), 10, "run", values, set) escape {
+                  _ -> panic("cannot write")
+                }
+              }),
+            )
+            outcome
+          })
+        },
+      )
+    },
+  )
+  assert (outcome, robot.moves) == (Succeeded, 5)
+}

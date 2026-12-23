@@ -1,0 +1,322 @@
+## Keeps a run in a folder, so that a viewer in another process can show it while it runs and after.
+## The viewer cannot slow the tree down or stop it.
+##
+## - `tree.json`: the nodes of the tree
+## - `ticks-0.jsonl`, `ticks-1.jsonl`, ...: 100 ticks each, as in `Record`
+## - `state.json`: whether the tree is paused or has ended
+## - `commands.jsonl`: what the viewer asks for; read by `operate` only
+import Lib.{
+  About,
+  Action,
+  Condition,
+  Fallback,
+  Force,
+  Guard,
+  Inverter,
+  Node,
+  Outcome,
+  Parallel,
+  Retry,
+  Sequence,
+  Step,
+  Stopped,
+  Succeeded,
+  Ticker,
+  Timeout,
+}
+import Record.{BadRecord, Tick, Value}
+import Std.Clock.{Clock}
+import Std.Console.{Console}
+import Std.Dynamic.{Decode, Encode}
+import Std.FileSystem.{
+  DirectoryNotEmpty,
+  FileAccessDenied,
+  FileNotFound,
+  FileSystem,
+  FileSystemFailure,
+  IsADirectory,
+  NotADirectory,
+}
+import Std.Instant
+import Std.Json
+import Std.State.{State}
+
+## A node of the tree. `path` is its place: `0/1` is the second child of the root.
+pub type Shown(path: String, kind: String, name: String, reads: List[String], writes: List[String])
+  derive Eq, Show, Encode, Decode
+
+## `run` is another one for every run.
+pub type Head(run: String, period: Int, operated: Bool, nodes: List[Shown])
+  derive Eq, Show, Encode, Decode
+
+## `outcome` is empty while the tree runs. `obeyed` counts the commands that have been read. `values`
+## are those after the last command.
+pub type Status(paused: Bool, obeyed: Int, outcome: String, values: List[Value])
+  derive Eq, Show, Encode, Decode
+
+## What a viewer can ask for: `pause`, `resume`, `step` or `set`.
+pub type Command(run: String, ask: String, key: String, value: String)
+  derive Eq, Show, Encode, Decode
+
+## Ticks in a file.
+pub const CHUNK: Int = 100
+
+## `Record.run` into `folder`, which is created or, if it has a run, emptied of it. `values` are shown
+## with each tick. A tick that cannot be written is lost with a line on standard error; the tree goes on.
+pub fn run[R, S](
+  tree: Node[Step[{ Ticker, R }]],
+  period: Int,
+  folder: String,
+  values: fn() -> List[(String, String)] fails {} uses { S },
+) -> Outcome
+  fails FileAccessDenied | FileNotFound | FileSystemFailure | IsADirectory | NotADirectory
+  uses { Async, Clock, Console, FileSystem, R, S } {
+  kept(tree, period, folder, values, None)
+}
+
+## `run` that also obeys the viewer: it can pause the ticks, make one tick, and give a value to `set`.
+##
+## Only for simulations. While the tree is paused no guard is checked, and an action that waits for
+## something else than a tick goes on. A motor keeps its last speed.
+pub fn operate[R, S](
+  tree: Node[Step[{ Ticker, R }]],
+  period: Int,
+  folder: String,
+  values: fn() -> List[(String, String)] fails {} uses { S },
+  set: fn(String, String) -> () fails {} uses { S },
+) -> Outcome
+  fails FileAccessDenied | FileNotFound | FileSystemFailure | IsADirectory | NotADirectory
+  uses { Async, Clock, Console, FileSystem, R, S } {
+  kept(tree, period, folder, values, Some(set))
+}
+
+# `lines` of the file `chunk` are written. `well` is False after a tick was lost.
+type Pen(chunk: Int, lines: Int, well: Bool, paused: Bool, obeyed: Int)
+
+fn kept[R, S](
+  tree: Node[Step[{ Ticker, R }]],
+  period: Int,
+  folder: String,
+  values: fn() -> List[(String, String)] fails {} uses { S },
+  set: Option[fn(String, String) -> () fails {} uses { S }],
+) -> Outcome
+  fails FileAccessDenied | FileNotFound | FileSystemFailure | IsADirectory | NotADirectory
+  uses { Async, Clock, Console, FileSystem, R, S } {
+  clock <- Clock
+  id = "#{Instant.to_unix_milliseconds(clock.now())}"
+  prepare(folder)
+  fs <- FileSystem
+  fs.write_text("#{folder}/ticks-0.jsonl", "")
+  fs.write_text("#{folder}/commands.jsonl", "")
+  tell(folder, Status(paused: False, obeyed: 0, outcome: "", values: []))
+  operated = set match {
+    Some(_) -> True
+    None    -> False
+  }
+  # The last one: a viewer that sees it can read the others.
+  fs.write_text(
+    "#{folder}/tree.json",
+    Json.encode(Head(run: id, period:, operated:, nodes: nodes(tree, "0"))),
+  )
+  (outcome, pen) = State.run(Pen(chunk: 0, lines: 0, well: True, paused: False, obeyed: 0), || {
+    Record.keep(tree, period, values, |line, last| {
+      put(folder, line)
+      set match {
+        Some(f) where !last -> obey(folder, id, values, f)
+        _                   -> ()
+      }
+    })
+  })
+  tell(
+    folder,
+    Status(
+      paused: False,
+      obeyed: pen.obeyed,
+      outcome: outcome match {
+        Succeeded        -> "Succeeded"
+        Stopped(reason:) -> "Stopped: #{reason}"
+      },
+      values: [],
+    ),
+  )
+  outcome
+}
+
+# Empties `folder` of the files of an earlier run, and of nothing else.
+fn prepare(folder: String) -> ()
+  fails FileAccessDenied | FileNotFound | FileSystemFailure | IsADirectory | NotADirectory
+  uses { FileSystem } {
+  fs <- FileSystem
+  fs.create_directory(folder)
+  names = fs.list_directory(folder)
+  old = List.filter(
+    names,
+    |n| n == "tree.json" || (String.starts_with(n, "ticks-") && String.ends_with(n, ".jsonl")),
+  )
+  List.each(
+    old,
+    |n| fs.remove("#{folder}/#{n}") escape {
+      DirectoryNotEmpty(path:) -> fail IsADirectory(path:)
+    },
+  )
+}
+
+fn tell(folder: String, status: Status) -> () uses { Console, FileSystem } {
+  fs <- FileSystem
+  fs.write_text("#{folder}/state.json", Json.encode(status)) escape {
+    _ -> {
+      console <- Console
+      console.print_error_line("btemel: cannot write #{folder}/state.json")
+    }
+  }
+}
+
+fn put(folder: String, line: String) -> () uses { Console, FileSystem, State[Pen] } {
+  fs <- FileSystem
+  pen <- State[Pen]
+  if pen.get().lines == CHUNK { pen.update(|p| Pen(chunk: p.chunk + 1, lines: 0, ..p)) } else { () }
+  ok = {
+    fs.append_text("#{folder}/ticks-#{pen.get().chunk}.jsonl", "#{line}\n")
+    True
+  } escape {
+    _ -> False
+  }
+  if !ok && pen.get().well {
+    console <- Console
+    console.print_error_line("btemel: cannot write to #{folder}; ticks are lost")
+  } else {
+    ()
+  }
+  pen.update(|p| Pen(lines: if ok { p.lines + 1 } else { p.lines }, well: ok, ..p))
+}
+
+# Does what the viewer asked for since the last time, and does not return while the tree is paused.
+fn obey[S](
+  folder: String,
+  id: String,
+  values: fn() -> List[(String, String)] fails {} uses { S },
+  set: fn(String, String) -> () fails {} uses { S },
+) -> () uses { Clock, Console, FileSystem, State[Pen], S } {
+  pen <- State[Pen]
+  fresh = commands(folder, pen.get().obeyed)
+  stepped = List.fold(fresh, from: False, f: |stepped, c| {
+    pen.update(|p| Pen(obeyed: p.obeyed + 1, ..p))
+    c match {
+      Some(Command(run:, ask:, key:, value:)) where run == id && !stepped -> ask match {
+        "pause" -> {
+          pen.update(|p| Pen(paused: True, ..p))
+          False
+        }
+        "resume" -> {
+          pen.update(|p| Pen(paused: False, ..p))
+          False
+        }
+        "step" -> {
+          pen.update(|p| Pen(paused: True, ..p))
+          True
+        }
+        "set" -> {
+          set(key, value)
+          False
+        }
+        _ -> False
+      }
+      _ -> stepped
+    }
+  })
+  if List.length(fresh) > 0 {
+    now = pen.get()
+    tell(
+      folder,
+      Status(
+        paused: now.paused,
+        obeyed: now.obeyed,
+        outcome: "",
+        values: List.map(values(), |(name, value)| Value(name:, value:)),
+      ),
+    )
+  } else {
+    ()
+  }
+  if pen.get().paused && !stepped {
+    clock <- Clock
+    clock.sleep(50)
+    obey(folder, id, values, set)
+  } else {
+    ()
+  }
+}
+
+# The commands after the first `n`; None is a line that is not one. A line that is still being
+# written is left for the next time.
+fn commands(folder: String, n: Int) -> List[Option[Command]] uses { FileSystem } {
+  fs <- FileSystem
+  text = fs.read_text("#{folder}/commands.jsonl") escape {
+    _ -> ""
+  }
+  lines = String.split(text, "\n")
+  List.take(lines, List.length(lines) - 1)
+    |> List.drop(n)
+    |> List.map(
+      |line| {
+        command: Command = Json.decode(line)
+        Some(command)
+      } escape {
+        _ -> None
+      },
+    )
+}
+
+## The ticks of the run in `folder`, for `Record.draw` and `Record.replay`.
+pub fn read(folder: String) -> List[Tick] fails BadRecord | FileNotFound uses { FileSystem } {
+  fs <- FileSystem
+  first = text_of("#{folder}/ticks-0.jsonl") match {
+    Some(text) -> text
+    None       -> fail FileNotFound(path: "#{folder}/ticks-0.jsonl")
+  }
+  Record.read(rest(folder, 1, first))
+}
+
+fn rest(folder: String, i: Int, text: String) -> String uses { FileSystem } {
+  text_of("#{folder}/ticks-#{i}.jsonl") match {
+    None       -> text
+    Some(more) -> rest(folder, i + 1, "#{text}#{more}")
+  }
+}
+
+fn text_of(path: String) -> Option[String] uses { FileSystem } {
+  fs <- FileSystem
+  {
+    Some(fs.read_text(path))
+  } escape {
+    _ -> None
+  }
+}
+
+## The nodes of a tree, parents before their children.
+pub fn nodes[A](node: Node[A], path: String) -> List[Shown] {
+  all = |cs| List.range(0, List.length(cs))
+    |> List.zip(cs)
+    |> List.flat_map(|(i, c)| nodes(c, "#{path}/#{i}"))
+  known = |kind: String, name: String, about: About, cs: List[Node[A]]| [
+    Shown(path:, kind:, name:, reads: about.reads, writes: about.writes),
+    ..all(cs),
+  ]
+  plain = |kind, name, cs| known(kind, name, Lib.unknown(), cs)
+  node match {
+    Action(name:, about:, ..)      -> known("Action", name, about, [])
+    Condition(name:, about:, ..)   -> known("Condition", name, about, [])
+    Guard(name:, about:, child:, ..) -> known("Guard", name, about, [child])
+    Sequence(name:, children:)     -> plain("Sequence", name, children)
+    Fallback(name:, children:)     -> plain("Fallback", name, children)
+    Parallel(name:, children:)     -> plain("Parallel", name, children)
+    Timeout(name:, ticks:, child:) -> plain("Timeout #{ticks}", name, [child])
+    Retry(name:, attempts:, child:) -> plain("Retry #{attempts}", name, [child])
+    Inverter(name:, child:)        -> plain("Inverter", name, [child])
+    Force(name:, success:, child:) -> plain(
+      if success { "ForceSuccess" } else { "ForceFailure" },
+      name,
+      [child],
+    )
+  }
+}

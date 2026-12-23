@@ -659,8 +659,10 @@ fn drive[S](period: Int, on_tick: fn(Snapshot) -> () fails {} uses { S }) -> Out
   pulse <- State[Pulse]
   clock.sleep(period)
   before = pulse.get().tick
+  # If the tree ends while `on_tick` runs, there is one more tick to tell of.
+  ended = ending.get().outcome
   on_tick(Snapshot(tick: before, board: board.get()))
-  ending.get().outcome match {
+  ended match {
     Some(outcome) -> outcome
     None -> {
       gate <- Gate
