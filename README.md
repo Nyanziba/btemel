@@ -133,8 +133,15 @@ the same.
 ## The viewer
 
 `Live.run(tree, period, folder, values)` is `Record.run` into a folder. The viewer shows that folder
-in a browser, while the tree runs and after: the state of every node and every value on one time
-axis. It is another process that only reads the files, so it cannot slow the tree down or stop it.
+in a browser, while the tree runs and after. It is another process that only reads the files, so it
+cannot slow the tree down or stop it.
+
+- **Tree**: the nodes as boxes with their state and the values of their ports. A dot shows the way
+  of the tick; a Parallel gets one for each child. A slow replay shows every tick, a live run as many
+  as the eye can follow.
+- **Map**, if the values have a place: `x;y;theta`, as `pose`, is the robot, or else the numbers `x`
+  and `y`. Other places, as `goal`, are marks.
+- **Time**: every node and every value on one time axis.
 
 ```sh
 cd examples/live && emela run                                # a simulated turtle, about a minute
