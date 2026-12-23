@@ -152,3 +152,9 @@ not moved twice by it.
 emela test   # random trees are compared with models that use no tasks
 cd examples/patrol && emela run
 ```
+
+## License
+
+[Apache-2.0](LICENSE). The sample trees marked as such in [`test/xml_test.emel`](test/xml_test.emel)
+are from [BehaviorTree.CPP](https://github.com/BehaviorTree/BehaviorTree.CPP), under the
+[MIT License](test/LICENSE.BehaviorTree.CPP). This project is not affiliated with it.
