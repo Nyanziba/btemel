@@ -274,7 +274,7 @@ fn a_sure_sibling_does_not_help_in_the_same_tick() {
   sure = |name, reads, writes| Lib.Action(
     name:,
     step: 0,
-    about: About(reads:, writes:, instant: True, certain: True),
+    about: About(id: "", note: "", reads:, writes:, instant: True, certain: True),
   )
   set = sure("set", [], ["goal"])
   drive = sure("drive", ["goal"], [])

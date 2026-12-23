@@ -44,11 +44,13 @@
   #views button[aria-pressed=true] { background: var(--running); border-color: var(--running); color: light-dark(#fff, #0d1420); }
   #figure { flex: 1; min-height: 0; display: flex; }
   #plane { flex: 1; min-width: 0; overflow: auto; display: flex; } #plane svg { display: block; margin: auto; flex: none; }
+  #list .row { height: 40px; } .words { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; } .last { color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; } #list .now { flex: none; max-width: 60%; }
   #board { width: 320px; flex: none; overflow: auto; background: var(--panel); border-left: 1px solid var(--line); }
   #map { display: block; width: 100%; border-bottom: 1px solid var(--line); } #map[hidden] { display: none; }
   .box { cursor: pointer; } .box:focus { outline: none; } .box:focus-visible .shape { stroke-dasharray: 4 2; }
   .box .shape { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
   .box .bar { fill: var(--line); } .box .sign { fill: var(--dim); font-size: 14px; font-weight: 700; } .box .label { fill: var(--dim); font-size: 13px; font-weight: 600; }
+  .box .note { fill: var(--text); font-size: 11px; }
   .box .sort, .box .port { fill: var(--dim); font-size: 11px; } .box .port .v { fill: var(--text); } .box .port .v.fresh { fill: var(--running); }
   .box.R, .edge.R { --c: var(--running); } .box.S, .edge.S { --c: var(--success); } .box.F, .edge.F { --c: var(--failure); } .box.H, .edge.H { --c: var(--halted); }
   .box:not(.I) .label { fill: var(--text); } .box:not(.I) .shape { stroke: var(--c); } .box:not(.I) .bar { fill: var(--c); } .box:not(.I) .sign { fill: var(--c); }
@@ -61,7 +63,7 @@
   #detail b { font-weight: 600; } #detail .dim { color: var(--dim); } #detail .bad { color: var(--failure); }
   #detail form { display: flex; gap: 8px; }
   #slide { flex: 1; min-width: 160px; padding: 0; accent-color: var(--running); }
-  #at { min-width: 9em; }
+  #at { min-width: 14em; }
   @media (max-width: 640px) { #figure { flex-direction: column; } #board { width: 100%; height: 45%; border-left: 0; border-top: 1px solid var(--line); } main { grid-template-columns: 55% 1fr; } .kind { display: none; } }
 </style>
 </head>
@@ -91,18 +93,32 @@
 const JA = {
   wait: "実行を待っています", live: "動作中", ended: "終了", paused: "一時停止中", server: "表示サーバーにつながりません",
   quiet: s => `${s} 秒間、新しい tick がありません。プログラムが止まっているかもしれません`,
-  pause: "一時停止", resume: "再開", step: "1 tick 進める", latest: "最新を追う", tree: "木", values: "値",
+  pause: "一時停止", resume: "再開", step: "1 tick 進める", latest: "最新を追う", axis: ms => `木（1 tick = ${ms} ms）`, values: "値",
   warn: "一時停止中は Guard も確認されません。シミュレーション専用です", pick: "行を押すと詳しく出ます",
+  by: n => `${n} が書く`, outside: "木の外のプログラムが書く",
   reads: "読む", writes: "書く", since: "この状態になった tick", never: "まだ動いていません", set: "書き換える", sent: "送りました",
-  R: "実行中", S: "成功", F: "失敗", H: "中断", I: "未実行", fig: "図", time: "時間軸", play: "再生", stop: "止める", speed: "再生の速さ", of: (a, b) => `tick ${a} / ${b}`, refused: "受け付けられませんでした",
+  does: {
+    Action: "実際に何かをする", Condition: "始まったときに 1 回だけ確かめる", Guard: "毎 tick 確かめて、偽になったら子を止める（ReactiveSequence）",
+    Sequence: "左から順に進み、1 つ失敗したら失敗", Fallback: "左から順に試し、1 つ成功したら成功", Parallel: "全部を同時に進め、1 つ失敗したら残りを止める",
+    Timeout: "決めた tick 数を過ぎたら子を止めて失敗", Retry: "子が失敗したら次の tick でやり直す", Inverter: "子の成功と失敗を逆にする",
+    ForceSuccess: "子がどう終わっても成功", ForceFailure: "子がどう終わっても失敗",
+  },
+  R: "実行中", S: "成功", F: "失敗", H: "中断", I: "未実行", fig: "図", time: "時間軸", play: "再生", stop: "止める", speed: "再生の速さ", ticks: (n, ms) => `${n} tick（${ms} ms）`, times: n => `最大 ${n} 回`, of: (a, b, s) => `tick ${a} / ${b}（約 ${s} 秒）`, refused: "受け付けられませんでした",
 };
 const EN = {
   wait: "Waiting for a run", live: "Running", ended: "Ended", paused: "Paused", server: "The viewer's server does not answer",
   quiet: s => `No new tick for ${s} s. The program may have stopped`,
-  pause: "Pause", resume: "Resume", step: "One tick", latest: "Follow", tree: "Tree", values: "Values",
+  pause: "Pause", resume: "Resume", step: "One tick", latest: "Follow", axis: ms => `Tree (1 tick = ${ms} ms)`, values: "Values",
   warn: "No guard is checked while paused. For simulations only", pick: "Select a row to see more",
+  by: n => `written by ${n}`, outside: "written by the program around the tree",
   reads: "reads", writes: "writes", since: "in this state since tick", never: "has not run yet", set: "Set", sent: "Sent",
-  R: "running", S: "success", F: "failure", H: "halted", I: "idle", fig: "Tree", time: "Time", play: "Play", stop: "Stop", speed: "speed", of: (a, b) => `tick ${a} / ${b}`, refused: "Refused",
+  does: {
+    Action: "does something", Condition: "is checked once, when it starts", Guard: "is checked on every tick; halts its child when it is false (ReactiveSequence)",
+    Sequence: "one after another; fails with the first failure", Fallback: "tries one after another; succeeds with the first success", Parallel: "all together; the first failure halts the rest",
+    Timeout: "halts its child and fails after so many ticks", Retry: "starts its child again in the tick after a failure", Inverter: "the opposite of its child",
+    ForceSuccess: "succeeds however its child ends", ForceFailure: "fails however its child ends",
+  },
+  R: "running", S: "success", F: "failure", H: "halted", I: "idle", fig: "Tree", time: "Time", play: "Play", stop: "Stop", speed: "speed", ticks: (n, ms) => `${n} ticks (${ms} ms)`, times: n => `up to ${n} times`, of: (a, b, s) => `tick ${a} / ${b} (about ${s} s)`, refused: "Refused",
 };
 const T = navigator.language.startsWith("ja") ? JA : EN;
 document.documentElement.lang = T === JA ? "ja" : "en";
@@ -190,7 +206,7 @@ function valuesAt(i) {
 
 function buildRows() {
   const labels = $("labels");
-  labels.replaceChildren(el("div", "title", T.tree));
+  labels.replaceChildren(el("div", "title", T.axis(run.period)));
   rows = [null];
   const row = (what, name, kind, depth) => {
     const e = el("div", "row");
@@ -206,9 +222,26 @@ function buildRows() {
     labels.append(e);
     rows.push({ ...what, e, mark, now });
   };
-  run.nodes.forEach((n, i) => row({ node: i }, n.name, /^(Action)$/.test(n.kind) || n.kind === n.name ? "" : n.kind, n.path.split("/").length - 1));
+  run.nodes.forEach((n, i) => row({ node: i }, n.name, sortOf(n), n.path.split("/").length - 1));
   if (keys.length) { labels.append(el("div", "title", T.values)); rows.push(null); }
   keys.forEach(k => row({ key: k }, k, "", 0));
+}
+
+// "Action · DriveTo": what kind of node it is and, if its name does not say so, which one.
+const sortOf = n => {
+  const [kind, count] = n.kind.split(" ");
+  if (count) return `${kind} · ${kind === "Timeout" ? T.ticks(+count, +count * run.period) : T.times(+count)}`;
+  return n.id && n.name !== n.id && !n.name.startsWith(`${n.id}(`) ? `${kind} · ${n.id}` : kind;
+};
+
+// A text as lines that fit; Japanese may break anywhere, other words only between them.
+function lines(text, max, size, most) {
+  const out = [""];
+  for (const w of text.match(/[\u3000-\u9fff\uff00-\uffef]|[^\s\u3000-\u9fff\uff00-\uffef]+\s*/g) ?? []) {
+    if (out.at(-1) && wide(out.at(-1) + w.trimEnd(), size) > max) out.push("");
+    out[out.length - 1] += w;
+  }
+  return out.length > most ? [...out.slice(0, most - 1), cut(out.slice(most - 1).join(""), max, size)] : out;
 }
 
 const same = (a, b) => a && b && a.node === b.node && a.key === b.key;
@@ -237,7 +270,7 @@ function draw(force) {
   const last = Math.max(0, ticks.length - 1);
   cursor = Math.min(Math.max(cursor, 0), last);
   $("slide").max = last; $("slide").value = cursor;
-  $("at").textContent = ticks.length ? T.of(ticks[cursor].tick, ticks[last].tick) : "";
+  $("at").textContent = ticks.length ? T.of(ticks[cursor].tick, ticks[last].tick, (ticks[cursor].tick * run.period / 1000).toFixed(1)) : "";
   $("latest").disabled = follow;
 
   const t = ticks[cursor], values = valuesAt(cursor), before = ticks[cursor - 1]?.values;
@@ -356,11 +389,16 @@ function drawDetail(force) {
   detailFor = want;
   if (!picked) { box.replaceChildren(el("span", "dim", T.pick), ...why(t)); return; }
   if (picked.key !== undefined) {
+    const c = changed(picked.key, cursor);
+    const writers = k => {
+      const by = run.nodes.filter(n => n.writes.includes(k));
+      return [...(c ? [el("span", "", `tick ${c.tick}: ${c.from} → ${c.to}`)] : []), ...(by.length ? by.map(n => el("span", "", `${T.writes}: ${n.name}${n.note ? ` — ${n.note}` : ""}`)) : [el("span", "dim", T.outside)])];
+    };
     const users = (list, word) => {
       const names = run.nodes.filter(n => n[list].includes(picked.key)).map(n => n.name);
       return names.length ? [el("span", "", `${word}: ${names.join(", ")}`)] : [];
     };
-    box.replaceChildren(el("b", "", picked.key), el("span", "value", valuesAt(cursor).get(picked.key) ?? "–"), ...users("writes", T.writes), ...users("reads", T.reads));
+    box.replaceChildren(el("b", "", picked.key), el("span", "value", valuesAt(cursor).get(picked.key) ?? "–"), ...writers(picked.key), ...users("reads", T.reads));
     if (run.operated && !state?.outcome) {
       const form = el("form"), input = el("input"), done = el("span", "dim");
       input.value = valuesAt(ticks.length - 1).get(picked.key) ?? ""; input.setAttribute("aria-label", picked.key);
@@ -373,7 +411,10 @@ function drawDetail(force) {
   const n = run.nodes[picked.node], s = t?.marks[picked.node] ?? "I";
   let i = cursor;
   while (i > 0 && ticks[i - 1].marks[picked.node] === s) i--;
-  box.replaceChildren(el("b", "", n.name), el("span", "dim", n.kind), el("span", "", s === "I" ? T.never : `${T[s]} — ${T.since} ${ticks[i].tick}`));
+  box.replaceChildren(el("b", "", n.name), el("span", "dim", sortOf(n)), el("span", "", s === "I" ? T.never : `${T[s]} — ${T.since} ${ticks[i].tick}`));
+  const what = T.does[n.kind.split(" ")[0]];
+  if (n.note) box.append(el("span", "", n.note));
+  if (what) box.append(el("span", "dim", what));
   if (n.reads.length) box.append(el("span", "", `${T.reads}: ${n.reads.join(", ")}`));
   if (n.writes.length) box.append(el("span", "", `${T.writes}: ${n.writes.join(", ")}`));
   if (s === "F") {
@@ -409,9 +450,10 @@ function buildFigure() {
   boxes = run.nodes.map((n, i) => {
     const leaf = n.kind === "Action" || n.kind === "Condition" || n.kind === "Guard";
     const ports = leaf ? [...n.reads.map(k => ["←", k]), ...n.writes.filter(k => !n.reads.includes(k)).map(k => ["→", k])].slice(0, 4) : [];
-    const sort = n.kind === "Action" ? "" : n.kind;
-    const w = Math.min(230, Math.max(96, 44 + wide(n.name, 13, 600), 24 + wide(sort, 11), ...ports.map(([, k]) => 36 + wide(k, 11) + 72)));
-    const b = { i, n, w, h: 30 + (sort ? 14 : 0) + ports.length * 15 + (ports.length ? 4 : 0), sort, ports, kids: [], depth: n.path.split("/").length - 1 };
+    const sort = `${KIND[n.kind.split(" ")[0]] ?? ""} ${sortOf(n)}`.trim();
+    const w = Math.min(230, Math.max(n.note ? Math.min(210, 30 + wide(n.note, 11)) : 96, 44 + wide(n.name, 13, 600), 28 + wide(sort, 11), ...ports.map(([, k]) => 36 + wide(k, 11) + 72)));
+    const note = n.note ? lines(n.note, w - 28, 11, 3) : [], top = 30 + (sort ? 14 : 0) + note.length * 14;
+    const b = { i, n, w, h: top + ports.length * 15 + (ports.length ? 4 : 0), sort, note, top, ports, kids: [], depth: n.path.split("/").length - 1 };
     at.set(n.path, b);
     const up = at.get(n.path.slice(0, n.path.lastIndexOf("/")));
     if (up) { b.up = up; up.kids.push(b); }
@@ -467,9 +509,10 @@ function layout() {
     if (b.n.kind !== "Condition") g.append(sv("rect", { class: "bar", x: 3, y: 6, width: 3, height: b.h - 12, rx: 1.5 }));
     g.append(sv("text", { class: "label", x: 14, y: 20 }, cut(b.n.name, b.w - 40, 13, 600)));
     b.sign = sv("text", { class: "sign", x: b.w - 12, y: 20, "text-anchor": "end" }); g.append(b.sign);
-    if (b.sort) g.append(sv("text", { class: "sort", x: 14, y: 35 }, `${KIND[b.sort.split(" ")[0]] ?? ""} ${b.sort}`));
+    if (b.sort) g.append(sv("text", { class: "sort", x: 14, y: 35 }, cut(b.sort, b.w - 24, 11)));
+    b.note.forEach((l, j) => g.append(sv("text", { class: "note", x: 14, y: 49 + j * 14 }, l)));
     b.vals = b.ports.map(([way, k], j) => {
-      const t = sv("text", { class: "port", x: 14, y: 30 + (b.sort ? 14 : 0) + 9 + j * 15 }, `${way} ${k} `), v = sv("tspan", { class: "v" });
+      const t = sv("text", { class: "port", x: 14, y: b.top + 9 + j * 15 }, `${way} ${k} `), v = sv("tspan", { class: "v" });
       t.append(v); g.append(t);
       return { k, v, room: b.w - 28 - wide(`${way} ${k} `, 11) };
     });
@@ -487,12 +530,14 @@ function buildBoard() {
   board.rows = keys.map(k => {
     const e = el("div", "row"), now = el("span", "now");
     e.tabIndex = 0; e.title = k;
-    e.append(el("span", "name", k), now);
+    const by = run.nodes.filter(n => n.writes.includes(k)).map(n => n.name), last = el("span", "last");
+    const words = el("span", "words"); words.append(el("span", "name", k), last);
+    e.append(words, now);
     const pick = () => { picked = { key: k }; draw(true); };
     e.onclick = pick;
     e.onkeydown = ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); } };
     board.append(e);
-    return { k, e, now };
+    return { k, e, now, by, last };
   });
 }
 
@@ -500,6 +545,15 @@ function buildBoard() {
 function reached(i, tick) {
   const t = ticks[tick], s = t.marks[i];
   return s === "R" || s !== (ticks[tick - 1]?.marks[i] ?? "I") || t.answered.has(run.nodes[i].path);
+}
+
+// The last change of a value up to a tick.
+function changed(k, upto) {
+  for (let i = Math.min(upto, ticks.length - 1); i > 0; i--) {
+    const from = ticks[i - 1].values.get(k), to = ticks[i].values.get(k);
+    if (from !== to) return { tick: ticks[i].tick, from: from ?? "–", to: to ?? "–" };
+  }
+  return null;
 }
 
 function drawFigure() {
@@ -521,6 +575,9 @@ function drawFigure() {
   }
   for (const r of $("list").rows ?? []) {
     r.now.textContent = values.get(r.k) ?? "–";
+    const c = changed(r.k, cursor);
+    r.last.textContent = r.by.length ? `${T.by(r.by.join(", "))}${c ? ` · tick ${c.tick}: ${c.from} → ${c.to}` : ""}` : T.outside;
+    r.last.title = r.last.textContent;
     r.now.classList.toggle("fresh", fresh(r.k));
     r.e.classList.toggle("picked", picked?.key === r.k);
   }

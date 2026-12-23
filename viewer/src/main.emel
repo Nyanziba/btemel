@@ -1,7 +1,7 @@
 # Shows a run that `Bt.Live` keeps in a folder. It only reads the folder, except for commands.jsonl.
 # Every request is a launch of its own, so nothing is kept here.
-import Bt.Live.{Command, Head}
-import Std.Dynamic.{DecodeError}
+import Bt.Live.{Command}
+import Std.Dynamic.{Decode, DecodeError}
 import Std.Env.{Env}
 import Std.FileSystem.{FileSystem}
 import Std.Http
@@ -12,6 +12,9 @@ import Std.Http.Response.{Response}
 import Std.Json
 import Std.Json.{SyntaxError}
 import Std.Process.{Process}
+
+# What is needed here of `Live.Head`, so that records of other versions open too.
+type Head(run: String, operated: Bool) derive Decode
 
 @entry(Http.serve)
 pub fn app(request: Request) -> Response {

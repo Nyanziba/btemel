@@ -21,4 +21,12 @@
     </RetryUntilSuccessful>
   </BehaviorTree>
 
+  <TreeNodesModel>
+    <Condition ID="BatteryAbove"><description>The battery is above min.</description></Condition>
+    <Action ID="DriveTo"><description>Drives to goal; the battery goes down on the way.</description></Action>
+    <Action ID="Charge"><description>Charges until the battery is full.</description></Action>
+    <Action ID="NextCorner"><description>Takes the corner after the one in goal.</description></Action>
+    <Action ID="Finished"><description>goal is the last corner; fails until then, so that the patrol goes on.</description></Action>
+  </TreeNodesModel>
+
 </root>

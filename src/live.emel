@@ -41,8 +41,16 @@ import Std.Instant
 import Std.Json
 import Std.State.{State}
 
-## A node of the tree. `path` is its place: `0/1` is the second child of the root.
-pub type Shown(path: String, kind: String, name: String, reads: List[String], writes: List[String])
+## A node of the tree. `id` is which action or condition it is, if that is known, and `note` what it does in words. `path` is its place: `0/1` is the second child of the root.
+pub type Shown(
+  path: String,
+  kind: String,
+  name: String,
+  id: String,
+  note: String,
+  reads: List[String],
+  writes: List[String],
+)
   derive Eq, Show, Encode, Decode
 
 ## `run` is another one for every run.
@@ -301,7 +309,15 @@ pub fn nodes[A](node: Node[A], path: String) -> List[Shown] {
     |> List.zip(cs)
     |> List.flat_map(|(i, c)| nodes(c, "#{path}/#{i}"))
   known = |kind: String, name: String, about: About, cs: List[Node[A]]| [
-    Shown(path:, kind:, name:, reads: about.reads, writes: about.writes),
+    Shown(
+      path:,
+      kind:,
+      name:,
+      id: about.id,
+      note: about.note,
+      reads: about.reads,
+      writes: about.writes,
+    ),
     ..all(cs),
   ]
   plain = |kind, name, cs| known(kind, name, Lib.unknown(), cs)

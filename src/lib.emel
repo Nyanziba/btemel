@@ -18,10 +18,18 @@ pub effect Ticker {
 ## What a leaf runs. `R` is the effects it uses.
 pub type Step[R](run: fn() -> () fails Failed uses { R })
 
-## What is known of a leaf without running it: the keys of the blackboard it reads and writes, and
+## What is known of a leaf without running it: which action or condition it is (`id`, or empty), what it
+## does in words (`note`, or empty), the keys of the blackboard it reads and writes, and
 ## whether it always ends in the tick it starts (`instant`) and never fails (`certain`). `Check` uses
 ## it.
-pub type About(reads: List[String], writes: List[String], instant: Bool, certain: Bool)
+pub type About(
+  id: String,
+  note: String,
+  reads: List[String],
+  writes: List[String],
+  instant: Bool,
+  certain: Bool,
+)
   derive Eq, Show
 
 ## A tree with leaves of type `A`. The shape does not depend on the effects of the leaves.
@@ -109,26 +117,31 @@ pub fn force[A](name: String, success: Bool, child: Node[A]) -> Node[A] {
 
 ## Nothing is known.
 pub fn unknown() -> About {
-  About(reads: [], writes: [], instant: False, certain: False)
+  About(id: "", note: "", reads: [], writes: [], instant: False, certain: False)
 }
 
 ## Tells `Check` which keys of the blackboard an action, a condition or a guard uses. Trees from XML
 ## know it already. Other nodes stay as they are.
 pub fn touching[A](node: Node[A], reads: List[String], writes: List[String]) -> Node[A] {
+  telling(node, |about| About(reads:, writes:, ..about))
+}
+
+## Says which action or condition this is, when `name` says what it is for: a viewer shows both.
+pub fn identified[A](node: Node[A], id: String) -> Node[A] {
+  telling(node, |about| About(id:, ..about))
+}
+
+## Says in words what an action, a condition or a guard does, for a viewer.
+pub fn described[A](node: Node[A], note: String) -> Node[A] {
+  telling(node, |about| About(note:, ..about))
+}
+
+fn telling[A](node: Node[A], f: fn(About) -> About) -> Node[A] {
   node match {
-    Action(name:, step:, about:) -> Action(name:, step:, about: About(reads:, writes:, ..about))
-    Condition(name:, step:, about:) -> Condition(
-      name:,
-      step:,
-      about: About(reads:, writes:, ..about),
-    )
-    Guard(name:, check:, about:, child:) -> Guard(
-      name:,
-      check:,
-      about: About(reads:, writes:, ..about),
-      child:,
-    )
-    _                            -> node
+    Action(name:, step:, about:)         -> Action(name:, step:, about: f(about))
+    Condition(name:, step:, about:)      -> Condition(name:, step:, about: f(about))
+    Guard(name:, check:, about:, child:) -> Guard(name:, check:, about: f(about), child:)
+    _                                    -> node
   }
 }
 

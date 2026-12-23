@@ -157,7 +157,7 @@ fn resolve(scope: Scope, port: String, raw: String) -> Ref {
 
 # ---- XML
 
-type Elem(tag: String, attrs: List[(String, String)], children: List[Elem], line: Int)
+type Elem(tag: String, attrs: List[(String, String)], children: List[Elem], text: String, line: Int)
 
 type Cursor(rest: List[Int], line: Int)
 
@@ -303,14 +303,39 @@ fn character(entity: String, line: Int) -> String fails Syntax {
   }
 }
 
+# The elements of <TreeNodesModel> that have text.
+const WORDED: List[String] = ["description", "input_port", "output_port", "inout_port"]
+
+fn squeezed(text: String) -> String {
+  String.code_points(text)
+    |> List.map(|x| if is_space(x) { 32 } else { x })
+    |> string
+    |> String.split(" ")
+    |> List.filter(|w| w != "")
+    |> String.join(" ")
+}
+
 fn element(c: Cursor) -> (Elem, Cursor) fails Syntax {
   (tag, after) = name(expect(c, "<"))
   (attrs, at) = attributes(after, [])
   eat(at, "/>") match {
-    Some(end) -> (Elem(tag:, attrs:, children: [], line: c.line), end)
+    Some(end) -> (Elem(tag:, attrs:, children: [], text: "", line: c.line), end)
+    None where List.any(WORDED, |t| t == tag) -> {
+      (raw, inside) = until(expect(at, ">"), "</")
+      (closed, end) = name(inside)
+      if closed == tag {
+        ()
+      } else {
+        fail Syntax(line: at.line, reason: "</#{closed}> closes <#{tag}>")
+      }
+      (
+        Elem(tag:, attrs:, children: [], text: squeezed(unescape(raw, at.line)), line: c.line),
+        expect(spaces(end), ">"),
+      )
+    }
     None -> {
       (children, end) = elements(expect(at, ">"), tag, [])
-      (Elem(tag:, attrs:, children:, line: c.line), end)
+      (Elem(tag:, attrs:, children:, text: "", line: c.line), end)
     }
   }
 }
@@ -359,9 +384,31 @@ enum Note {
 }
 
 # Where a node is built. `open` are the trees it is inside of.
+# What <TreeNodesModel> says of the actions and conditions.
+fn described(root: Elem) -> List[(String, String)] {
+  List.filter(root.children, |c| c.tag == "TreeNodesModel")
+    |> List.flat_map(|m| m.children)
+    |> List.flat_map(|n| {
+      List.filter(n.children, |c| c.tag == "description")
+        |> List.map(|d| (attr(n, "ID") |> Option.or(n.tag), d.text))
+    })
+}
+
+# The words of the node itself, or else those of its model.
+fn note_of(e: Elem, id: String, notes: List[(String, String)]) -> String {
+  attr(e, "_description") match {
+    Some(text) -> squeezed(text)
+    None -> List.filter(notes, |(k, _)| k == id) match {
+      [(_, text), ..] -> text
+      []              -> ""
+    }
+  }
+}
+
 type Place[R](
   trees: List[(String, Elem)],
   leaves: List[Leaf[R]],
+  notes: List[(String, String)],
   period: Int,
   open: List[String],
   scope: Scope,
@@ -454,6 +501,7 @@ fn load_main[R](
   place = Place(
     trees:,
     leaves:,
+    notes: described(root),
     period:,
     open: [attr(first, "ID") |> Option.or("")],
     scope: Main,
@@ -713,7 +761,10 @@ fn subtree[R](e: Elem, place: Place[R]) -> (Node[Step[{ Board, R }]], List[Note]
     Some("1")    -> True
     _            -> False
   }
-  hidden = List.filter(e.attrs, |(k, _)| String.starts_with(k, "_") && k != "_autoremap")
+  hidden = List.filter(
+    e.attrs,
+    |(k, _)| String.starts_with(k, "_") && k != "_autoremap" && k != "_description",
+  )
     |> List.flat_map(|(k, _)| bad(e, "<SubTree> has no attribute #{k}"))
   links = List.filter(ports_of(e), |(k, _)| !String.starts_with(k, "_"))
     |> List.map(|(k, v)| (k, resolve(place.scope, k, v)))
@@ -743,7 +794,7 @@ fn set_blackboard[R](
   (attr(e, "value"), attr(e, "output_key")) match {
     (Some(v), Some(k)) -> {
       to = resolve(place.scope, "output_key", if String.starts_with(k, "{") { k } else { "{#{k}}" })
-      (n, p) = assign(e, label, [(to, resolve(place.scope, "value", v))])
+      (n, p) = assign(e, label, "#{k} := #{v}", [(to, resolve(place.scope, "value", v))])
       (n, List.append(extra(e, ["value", "output_key"]), p))
     }
     _ -> (hole(), bad(e, "<SetBlackboard> needs value and output_key"))
@@ -758,6 +809,7 @@ fn script[R](e: Elem, label: String, place: Place[R]) -> (Node[Step[{ Board, R }
       (n, p) = assign(
         e,
         label,
+        code,
         assignments(code) |> List.map(
           |(k, v)| (
             find(place.scope, k),
@@ -838,6 +890,7 @@ fn is_name(s: String) -> Bool {
 fn assign[R](
   e: Elem,
   label: String,
+  code: String,
   pairs: List[(Ref, Ref)],
 ) -> (Node[Step[{ Board, R }]], List[Note]) {
   wire = |ref, writes| ref match {
@@ -867,7 +920,14 @@ fn assign[R](
     ),
   )
   (_, writes) = touched(notes)
-  about = About(reads:, writes:, instant: True, certain: List.length(reads) == 0)
+  about = About(
+    id: e.tag,
+    note: note_of(e, "", []) |> (|n| if n == "" { squeezed(code) } else { n }),
+    reads:,
+    writes:,
+    instant: True,
+    certain: List.length(reads) == 0,
+  )
   run = || List.each(moves, |(to, from)| Blackboard.write(to, Blackboard.read(from)))
   (Lib.Action(name: label, step: Step(run:), about:), notes)
 }
@@ -948,7 +1008,9 @@ fn made[R](
   # After a bad port the ports behind it were not asked for.
   unasked = if List.length(p) > 0 { [] } else { extra(e, ["ID", ..noted.asked]) }
   (
-    Lib.touching(n, reads, writes),
+    Lib.touching(n, reads, writes)
+      |> Lib.identified(id)
+      |> Lib.described(note_of(e, id, place.notes)),
     List.append(found, List.append(p, List.append(unasked, noted.wires))),
   )
 }
@@ -966,7 +1028,7 @@ fn touched(notes: List[Note]) -> (List[String], List[String]) {
 }
 
 fn ports_of(e: Elem) -> List[(String, String)] {
-  List.filter(e.attrs, |(k, _)| k != "ID" && k != "name")
+  List.filter(e.attrs, |(k, _)| k != "ID" && k != "name" && k != "_description")
 }
 
 fn called(e: Elem, id: String) -> String {
@@ -1001,7 +1063,10 @@ fn asked(e: Elem, id: String, scope: Scope) -> (String, String) {
 
 # The attributes that `e` cannot have.
 fn extra(e: Elem, allowed: List[String]) -> List[Note] {
-  List.filter(e.attrs, |(k, _)| k != "name" && !List.any(allowed, |a| a == k))
+  List.filter(
+    e.attrs,
+    |(k, _)| k != "name" && k != "_description" && !List.any(allowed, |a| a == k),
+  )
     |> List.flat_map(|(k, _)| bad(e, "<#{e.tag}> has no attribute #{k}"))
 }
 

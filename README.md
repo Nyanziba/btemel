@@ -96,7 +96,9 @@ Xml.action("DriveTo", |ports| {
 | `Action ID`, `Condition ID`, `<MyNode/>` | the leaf of that name |
 
 Anything else is a problem, not ignored: other scripts, `_skipIf` and the like, `ReactiveFallback`,
-`Repeat`, `<include>`. `TreeNodesModel` is skipped.
+`Repeat`, `<include>`. Of `TreeNodesModel` only the
+`<description>` of an action or a condition is read, for the viewer; `_description` on a node says
+more than that of its model.
 
 ## The blackboard
 

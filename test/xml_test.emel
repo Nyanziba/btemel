@@ -526,3 +526,40 @@ fn the_subtree_example_writes_before_it_reads() {
     UnknownAction(name:) -> panic(name)
   }
 }
+
+@test
+fn a_node_with_a_name_keeps_its_id() {
+  tree = read(
+    "<Sequence><Say name='greet' message='hi'/><Action ID='Say' message='ho'/><Script code='a := 1'/></Sequence>",
+    [says("Say")],
+  )
+  tree match {
+    Lib.Sequence(
+      children: [
+        Lib.Action(name: "greet", about: a, ..),
+        Lib.Action(about: b, ..),
+        Lib.Action(about: c, ..),
+      ],
+      ..,
+    ) -> {
+      assert (a.id, b.id, c.id) == ("Say", "Say", "Script")
+    }
+    _ -> panic(drawn(tree))
+  }
+}
+
+const DESCRIBED: String = "<root BTCPP_format='4'><BehaviorTree ID='MainTree'><Sequence _description='all of it'><Say message='hi'/><Say message='ho' _description='only &amp; here'/><Script code='a := 1; b := a'/></Sequence></BehaviorTree><TreeNodesModel><Action ID='Say'><input_port name='message' type='std::string'>what to say</input_port><description>says a message\n   out loud</description></Action><Condition ID='Other'/></TreeNodesModel></root>"
+
+@test
+fn descriptions_are_kept() {
+  loaded(DESCRIBED, [says("Say")]) match {
+    Lib.Sequence(
+      children: [Lib.Action(about: a, ..), Lib.Action(about: b, ..), Lib.Action(about: c, ..)],
+      ..,
+    ) -> {
+      assert (a.note, b.note, c.note)
+        == ("says a message out loud", "only & here", "a := 1; b := a")
+    }
+    _ -> panic("another tree")
+  }
+}
