@@ -140,7 +140,7 @@ flowchart LR
 
 ## 1 ティックの分かれ方
 
-元のコード：`src/check.emel` の `tick`、`watch`、`watch_at`、`act`、`act_at`、`begin`、`next`、`on`、`move`、`join`、`each_of`、`unsure`、`word`、`Move`、`src/lib.emel` の `About`、`unknown`、`action`、`drive`、`exec`、`keep`、`expire`、`src/xml.emel` の `assign`、`script`、`set_blackboard`
+元のコード：`src/check.emel` の `tick`、`watch`、`watch_at`、`act`、`act_at`、`begin`、`next`、`on`、`move`、`join`、`each_of`、`unsure`、`word`、`Move`、`src/lib.emel` の `About`、`unknown`、`action`、`drive`、`exec`、`keep`、`expire`、`again`、`src/xml.emel` の `assign`、`script`、`set_blackboard`
 
 1 ティックは、`Bt.run` と同じ 2 段に分けて計算する。
 

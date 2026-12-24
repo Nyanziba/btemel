@@ -1,5 +1,5 @@
 # doc-sync が書く。手で直さない。
-docs/check.md	1 ティックの分かれ方	-	-	95eff03ee1400f84
+docs/check.md	1 ティックの分かれ方	-	-	a5bc3e20757d7909
 docs/check.md	1 ティックの分かれ方	src/check.emel	Move	3:9e30a3cb602ecd099b8112
 docs/check.md	1 ティックの分かれ方	src/check.emel	act	26:04244c5015d0c24884ab39
 docs/check.md	1 ティックの分かれ方	src/check.emel	act_at	6:fa93b9b773a8a20343aea3
@@ -16,6 +16,7 @@ docs/check.md	1 ティックの分かれ方	src/check.emel	watch_at	13:e0a19d08f
 docs/check.md	1 ティックの分かれ方	src/check.emel	word	8:76a2dc555fe40e1eccac9b
 docs/check.md	1 ティックの分かれ方	src/lib.emel	About	13:2990b5e49fd96948d71c6f
 docs/check.md	1 ティックの分かれ方	src/lib.emel	action	3:a4df1ed0eed65c6fba49b8
+docs/check.md	1 ティックの分かれ方	src/lib.emel	again	19:47ec9876d2188a54748082
 docs/check.md	1 ティックの分かれ方	src/lib.emel	drive	25:e130af060a529f405a2cfc
 docs/check.md	1 ティックの分かれ方	src/lib.emel	exec	16:aa261a69329917e2d60856
 docs/check.md	1 ティックの分かれ方	src/lib.emel	expire	9:bb25b37d88d743de242181
@@ -169,12 +170,13 @@ docs/check.md	間違えやすいところ	src/xml.emel	asked	25:87c5aec91ec6cc59
 docs/check.md	間違えやすいところ	src/xml.emel	find	17:d41861ba5ac50d69c295b8
 docs/check.md	間違えやすいところ	src/xml.emel	resolve	12:0945ee855ca8587ff07f4f
 docs/check.md	間違えやすいところ	src/xml.emel	subtree	29:d5243513ae69fe5d15d278
-docs/tick.md	1 ティックの中で起きること	-	-	bdde32c2f626db69
+docs/tick.md	1 ティックの中で起きること	-	-	32754770cc615898
 docs/tick.md	1 ティックの中で起きること	src/lib.emel	GateTicker	7:88dc3a9fc20c3b66e4211b
 docs/tick.md	1 ティックの中で起きること	src/lib.emel	Gates	69:f300e6f74a6ca4d0492469
 docs/tick.md	1 ティックの中で起きること	src/lib.emel	Spanning	25:d5b76c95d884309a3b6cf6
 docs/tick.md	1 ティックの中で起きること	src/lib.emel	Ticker	5:7cd0abbc12ff814ac2299a
 docs/tick.md	1 ティックの中で起きること	src/lib.emel	Waiting	16:91a5d6b532809e691a29d5
+docs/tick.md	1 ティックの中で起きること	src/lib.emel	again	19:47ec9876d2188a54748082
 docs/tick.md	1 ティックの中で起きること	src/lib.emel	body	46:eed04be857f42a69c43d85
 docs/tick.md	1 ティックの中で起きること	src/lib.emel	drive	25:e130af060a529f405a2cfc
 docs/tick.md	1 ティックの中で起きること	src/lib.emel	exec	16:aa261a69329917e2d60856
@@ -249,7 +251,7 @@ docs/tick.md	誰がどこで待つか	src/lib.emel	expire	9:bb25b37d88d743de2421
 docs/tick.md	誰がどこで待つか	src/lib.emel	keep	6:734add239f9f8240cb3118
 docs/tick.md	誰がどこで待つか	src/lib.emel	run	55:2ca8a329939b482caf5ae3
 docs/tick.md	誰がどこで待つか	src/lib.emel	slot	8:1993d4faa6beb6ee934d5d
-docs/tick.md	部品の役割	-	-	7292b44fe8c4ee98
+docs/tick.md	部品の役割	-	-	f39035dcf7b9ae2c
 docs/tick.md	部品の役割	src/lib.emel	Gates	69:f300e6f74a6ca4d0492469
 docs/tick.md	部品の役割	src/lib.emel	NodeScope	22:25338a4cb786dfc65599e7
 docs/tick.md	部品の役割	src/lib.emel	Pulse	16:27af90cab4a1c1834880fe
