@@ -1,6 +1,6 @@
 # 1 ティックの中で起きること
 
-元のコード：`src/lib.emel` の `run`、`drive`、`Ticker`、`GateTicker`、`keep`、`expire`、`exec`、`watched`、`part`、`Spanning`、`Waiting`、`Gates`、`slot`、`is_settled`、`body`
+元のコード：`src/lib.emel` の `run`、`drive`、`Ticker`、`GateTicker`、`keep`、`expire`、`exec`、`watched`、`part`、`Spanning`、`Waiting`、`Gates`、`slot`、`is_settled`、`body`、`again`
 
 `Bt.run` は、ツリーを「ティック」という刻みで進める。アクションは `ticker.next()` を呼ぶたびに、次のティックまで待つ。
 
@@ -196,12 +196,12 @@ Succeeded
 |---|---|
 | `run` | 列や状態を用意し、ツリーと `drive` を並べて動かす |
 | `drive` | ティックを進める |
-| `Pulse` | ティックの番号、いまが見張りの段か、待っている数、見張りの数、終わった子の数、止めている途中のノード |
+| `Pulse` | ティックの番号、いまが見張りの段か、待っている数、見張りの数、成功した子の数、止めている途中のノード |
 | `Gates`、`is_settled` | 列を選んで待たせる。起こす。片付くまで待つ |
 | `Waiting`、`slot` | 待っている数を、列ごとに数える |
 | `exec`、`body` | ノードを 1 つ動かす。種類ごとの動きは `body` |
 | `watched` | Guard と Timeout で、見張りと子を並べて動かす。先に終わったほうで決まる |
-| `part`、`Spanning` | 見張りと、終わった子を数える。Guard、Timeout、Parallel の子が止まり終わるまで、「止めている途中」の印を付ける |
+| `part`、`Spanning` | 見張りと、成功した子を数える。Guard、Timeout、Parallel の子が止まり終わるまで、「止めている途中」の印を付ける |
 | `keep`、`expire` | Guard の見張りと、Timeout の見張り |
 | `NodeScope` | ノードの状態を記録する。割り込まれたら `Halted` にする |
 | `again` | Retry の次の回 |
