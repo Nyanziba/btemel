@@ -563,3 +563,31 @@ fn descriptions_are_kept() {
     _ -> panic("another tree")
   }
 }
+
+@test
+fn boolean_ports_accept_digits_and_write_words() {
+  kind = Blackboard.bool()
+  parse = kind.parse
+  show = kind.show
+  assert parse("1") == True
+  assert parse("0") == False
+  assert parse("true") == True
+  assert parse("false") == False
+  assert show(True) == "true"
+  assert show(False) == "false"
+}
+
+@test
+fn tabs_and_carriage_returns_separate_xml_attributes() {
+  tree = read("<Timeout\tmsec\r=\t'10'\r><A/></Timeout>", [does("A", 0)])
+  assert drawn(tree) == "· Timeout [Timeout 1]\n  · A"
+}
+
+@test
+fn a_duplicate_attribute_points_to_the_second_occurrence() {
+  [" ", "\t", "\r", "\r\n"].each(|gap| {
+    body = "<Timeout msec='10'\n#{gap}msec='20'><A/></Timeout>"
+    line = if gap == "\r\n" { 5 } else { 4 }
+    assert wrong(body, [does("A", 0)]) == [(line, "msec is given twice")]
+  })
+}
