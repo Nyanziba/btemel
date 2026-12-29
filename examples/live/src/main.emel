@@ -121,7 +121,7 @@ fn leaves() -> List[Leaf[{ Board, Ticker }]] {
 }
 
 fn main() {
-  with Process {
+  with Process() {
     console <- Console
     fs <- FileSystem
     {

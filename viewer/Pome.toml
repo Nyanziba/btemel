@@ -1,10 +1,10 @@
 [pome]
 name = "github.com/Nyanziba/btemel/viewer"
 version = "0.1.0"
-emela = "0.29.2"
+emela = "0.29.3"
 
 [dependencies]
-"github.com/Nyanziba/btemel" = "v0.1.0"
+"github.com/Nyanziba/btemel" = "v0.1.1"
 
 [replace]
 "github.com/Nyanziba/btemel" = { path = ".." }

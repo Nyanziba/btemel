@@ -639,7 +639,7 @@ pub fn run[R, S](
                 Queue[Settled](capacity: 1),
                 Gates(act_even:, act_odd:, watch_even:, watch_odd:, fresh:),
                 GateTicker,
-                tasks = Task.Group,
+                tasks = Task.Group(),
               ) {
                 tasks.start(|| {
                   result = {
