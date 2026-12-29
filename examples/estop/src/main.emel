@@ -56,7 +56,7 @@ fn look_at(path: String) {
 }
 
 fn main() {
-  with Process {
+  with Process() {
     look_at("looks_once.xml")
     look_at("keeps_looking.xml")
     look_at("misspelt.xml")

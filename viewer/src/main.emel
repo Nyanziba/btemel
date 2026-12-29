@@ -18,7 +18,7 @@ type Head(run: String, operated: Bool) derive Decode
 
 @entry(Http.serve)
 pub fn app(request: Request) -> Response {
-  with Process {
+  with Process() {
     env <- Env
     folder = env.get("BTEMEL_RUN") match {
       Some(path) -> path

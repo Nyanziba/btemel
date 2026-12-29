@@ -132,7 +132,7 @@ fn play(path: String) {
 }
 
 fn main() {
-  with Process {
+  with Process() {
     look_at("tree.xml")
     look_at("fallback.xml")
     record("100", "full.jsonl")
