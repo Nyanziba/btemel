@@ -1,5 +1,5 @@
 [pome]
 name = "github.com/Nyanziba/btemel"
 module = "Bt"
-version = "0.1.0"
+version = "0.1.1"
 emela = "0.29.3"

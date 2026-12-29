@@ -218,8 +218,8 @@ docs/tick.md	Guard の条件が外れたとき	src/lib.emel	keep	6:734add239f9f8
 docs/tick.md	Guard の条件が外れたとき	src/lib.emel	part	25:30169cd50140b5cc82d9ad
 docs/tick.md	Guard の条件が外れたとき	src/lib.emel	slot	8:1993d4faa6beb6ee934d5d
 docs/tick.md	Guard の条件が外れたとき	src/lib.emel	watched	10:a1e4824586e28be8b59297
-docs/tick.md	使い方	-	-	0ef1a48a209c0210
-docs/tick.md	使い方	Pome.toml	-	5:43f68843e0c90948a78797
+docs/tick.md	使い方	-	-	dd8c2d1993ab746f
+docs/tick.md	使い方	Pome.toml	-	5:43f688f3506c17097cfb2d
 docs/tick.md	使い方	src/lib.emel	GateTicker	7:88dc3a9fc20c3b66e4211b
 docs/tick.md	使い方	src/lib.emel	Gates	69:f300e6f74a6ca4d0492469
 docs/tick.md	使い方	src/lib.emel	Outcome	5:d2c19d3c75238004e3733d

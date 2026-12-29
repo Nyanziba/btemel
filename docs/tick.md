@@ -93,7 +93,7 @@ sequenceDiagram
 元のコード：`Pome.toml`、`src/lib.emel` の `run`、`drive`、`guard`、`fallback`、`action`、`Ticker`、`Outcome`、`Snapshot`、`exec`、`body`、`checking`、`keep`、`watched`、`first_of`、`GateTicker`、`Waiting`、`Gates`
 
 ```sh
-emela pome add github.com/Nyanziba/btemel@v0.1.0
+emela pome add github.com/Nyanziba/btemel@v0.1.1
 ```
 
 `Bt.run(tree, period, on_tick)` に、ツリー、ティックの間に眠る長さ（ミリ秒）、ティックごとに呼ぶ関数を渡す。

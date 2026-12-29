@@ -15,7 +15,7 @@ Bt.fallback("root", [
 ```
 
 ```bash
-emela pome add github.com/Nyanziba/btemel@v0.1.0
+emela pome add github.com/Nyanziba/btemel@v0.1.1
 ```
 
 | Node | Ends with |
